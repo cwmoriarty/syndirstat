@@ -1,0 +1,7 @@
+#!/bin/sh
+# SynDirStat preuninst script
+SSS="/var/packages/syn-dirstat/scripts/start-stop-status"
+if [ -x "${SSS}" ]; then
+    "${SSS}" stop
+fi
+exit 0

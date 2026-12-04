@@ -1,0 +1,23 @@
+services:
+  syndirstat:
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile
+    image: ghcr.io/cwmoriarty/syndirstat:2.0.0
+    container_name: syndirstat
+    restart: unless-stopped
+    ports:
+      - "8742:8742"
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8742"
+      - "--data-dir"
+      - "/data/index"
+    volumes:
+      - /volume1:/volume1
+      - ./data/index:/data/index
+    # Optional: uncomment on Intel/AMD Synology models with /dev/dri for hardware video decode
+    # devices:
+    #   - /dev/dri:/dev/dri

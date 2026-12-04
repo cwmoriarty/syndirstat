@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "SYNO.SDS.SynDirStat.Instance": {
+      "allUsers": true,
+      "desc": "SynDirStat Storage Treemap & Analysis",
+      "icon": "images/syndirstat-{0}.png",
+      "port": "8742",
+      "protocol": "http",
+      "title": "SynDirStat",
+      "type": "url",
+      "url": "/"
+    }
+  }
+}

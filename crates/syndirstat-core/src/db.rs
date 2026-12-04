@@ -1,0 +1,1435 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::models::{
+    AccessError, AppSettings, BloatReport, BtrfsInfo, ComparisonResult, ExtensionStat,
+    ScanSchedule, ScanSnapshot, ShareSize, SnapshotSummary, VolumeInfo, new_uuid_v4, now_rfc3339,
+    now_unix_secs, unix_to_rfc3339,
+};
+pub use crate::models::{CachedHashRow, JournalEntry};
+use crate::platform::ensure_local_db_dir;
+use crate::tree_json::{read_tree_gzip, write_tree_gzip};
+
+const DEFAULT_LIST_LIMIT: usize = 100;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS snapshots (
+    id TEXT PRIMARY KEY,
+    created_at DATETIME NOT NULL,
+    volume_path TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL,
+    total_allocated INTEGER NOT NULL,
+    total_files INTEGER NOT NULL,
+    total_dirs INTEGER NOT NULL,
+    duration_secs REAL NOT NULL,
+    extensions_json TEXT,
+    volume_info_json TEXT,
+    meta_json TEXT,
+    bloat_json TEXT,
+    tree_gzip BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_root ON snapshots(root_path);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    frequency TEXT NOT NULL,
+    hour INTEGER NOT NULL DEFAULT 3,
+    minute INTEGER NOT NULL DEFAULT 0,
+    weekday INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT DEFAULT '',
+    next_run_at TEXT DEFAULT '',
+    last_status TEXT DEFAULT '',
+    last_error TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_hashes (
+    path TEXT NOT NULL,
+    algo TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_sec INTEGER NOT NULL,
+    mtime_nsec INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (path, algo)
+);
+
+CREATE TABLE IF NOT EXISTS remediation_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    dry_run INTEGER NOT NULL,
+    group_id TEXT NOT NULL,
+    keeper_path TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    dest_path TEXT,
+    logical_bytes INTEGER NOT NULL,
+    physical_freed_bytes INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_journal_created ON remediation_journal(id DESC);
+"#;
+
+#[derive(Debug)]
+pub enum DbError {
+    NetworkFilesystem(String),
+    NotFound(String),
+    InvalidInput(String),
+    Sqlite(rusqlite::Error),
+    Io(io::Error),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NetworkFilesystem(msg) => write!(f, "{msg}"),
+            Self::NotFound(msg) => write!(f, "{msg}"),
+            Self::InvalidInput(msg) => write!(f, "{msg}"),
+            Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Json(err) => write!(f, "JSON error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
+impl From<io::Error> for DbError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for DbError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SnapshotMeta {
+    recycle_bytes: u64,
+    syno_meta_bytes: u64,
+    hardlink_saved_bytes: u64,
+    inaccessible_dirs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    access_errors: Vec<AccessError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    btrfs_info: Option<BtrfsInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    top_children: Vec<ShareSize>,
+}
+
+fn u64_to_i64(v: u64) -> i64 {
+    v.min(i64::MAX as u64) as i64
+}
+
+fn i64_to_u64(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
+fn normalize_limit(limit: usize) -> i64 {
+    let effective = if limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        limit
+    };
+    effective.min(i64::MAX as usize) as i64
+}
+
+fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<SnapshotSummary> {
+    let meta_json: String = row.get(9)?;
+    let top_children = if meta_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str::<SnapshotMeta>(&meta_json)
+            .map(|m| m.top_children)
+            .unwrap_or_default()
+    };
+    Ok(SnapshotSummary {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        volume_path: row.get(2)?,
+        root_path: row.get(3)?,
+        total_bytes: i64_to_u64(row.get(4)?),
+        total_allocated: i64_to_u64(row.get(5)?),
+        total_files: i64_to_u64(row.get(6)?),
+        total_dirs: i64_to_u64(row.get(7)?),
+        duration_secs: row.get(8)?,
+        top_children,
+    })
+}
+
+fn map_schedule_row(row: &Row<'_>) -> rusqlite::Result<ScanSchedule> {
+    let enabled_int: i64 = row.get(6)?;
+    let last_run: String = row.get(7)?;
+    let next_run: String = row.get(8)?;
+    Ok(ScanSchedule {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        frequency: row.get(2)?,
+        hour: row.get(3)?,
+        minute: row.get(4)?,
+        weekday: row.get(5)?,
+        enabled: enabled_int != 0,
+        last_run_at: if last_run.is_empty() {
+            None
+        } else {
+            Some(last_run)
+        },
+        next_run_at: if next_run.is_empty() {
+            None
+        } else {
+            Some(next_run)
+        },
+        last_status: row.get(9)?,
+        last_error: row.get(10)?,
+        created_at: row.get(11)?,
+    })
+}
+
+pub struct Database {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn new(data_dir: &Path) -> Result<Self, DbError> {
+        Self::open_internal(data_dir, true)
+    }
+
+    pub fn new_unchecked_for_test(data_dir: &Path) -> Result<Self, DbError> {
+        Self::open_internal(data_dir, false)
+    }
+
+    fn open_internal(data_dir: &Path, check_local_fs: bool) -> Result<Self, DbError> {
+        if check_local_fs {
+            ensure_local_db_dir(data_dir).map_err(DbError::NetworkFilesystem)?;
+        }
+        std::fs::create_dir_all(data_dir)?;
+        let db_path = data_dir.join("syndirstat.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        Self::migrate(&conn)?;
+        Ok(Self {
+            db_path,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn migrate(conn: &Connection) -> Result<(), DbError> {
+        conn.execute_batch(SCHEMA_SQL)?;
+
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(snapshots)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<HashSet<String>>>()?
+        };
+
+        for (col, ty) in [
+            ("volume_info_json", "TEXT"),
+            ("meta_json", "TEXT"),
+            ("bloat_json", "TEXT"),
+        ] {
+            if !existing_cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE snapshots ADD COLUMN {col} {ty}"), [])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn save_snapshot(&self, snap: &ScanSnapshot) -> Result<String, DbError> {
+        let id = if snap.id.is_empty() {
+            new_uuid_v4()
+        } else {
+            snap.id.clone()
+        };
+        let created_at = if snap.created_at.is_empty() {
+            now_rfc3339()
+        } else {
+            snap.created_at.clone()
+        };
+
+        // Compress tree JSON and serialize metadata outside the SQLite mutex.
+        let mut tree_gzip = Vec::new();
+        write_tree_gzip(&mut tree_gzip, &snap.tree)?;
+
+        let exts_json = serde_json::to_string(&snap.extensions)?;
+        let vol_json = match &snap.volume_info {
+            Some(vol) => serde_json::to_string(vol)?,
+            None => String::new(),
+        };
+        let meta_json = serde_json::to_string(&SnapshotMeta {
+            recycle_bytes: snap.recycle_bytes,
+            syno_meta_bytes: snap.syno_meta_bytes,
+            hardlink_saved_bytes: snap.hardlink_saved_bytes,
+            inaccessible_dirs: snap.inaccessible_dirs,
+            access_errors: snap.access_errors.clone(),
+            btrfs_info: snap.btrfs_info.clone(),
+            top_children: snap.tree.top_children(10),
+        })?;
+        let bloat_json = serde_json::to_string(&snap.bloat_report)?;
+
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO snapshots (
+                id, created_at, volume_path, root_path, total_bytes, total_allocated,
+                total_files, total_dirs, duration_secs, extensions_json,
+                volume_info_json, meta_json, bloat_json, tree_gzip
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                id,
+                created_at,
+                snap.volume_path,
+                snap.root_path,
+                u64_to_i64(snap.total_bytes),
+                u64_to_i64(snap.total_allocated),
+                u64_to_i64(snap.total_files),
+                u64_to_i64(snap.total_dirs),
+                snap.duration_secs,
+                exts_json,
+                vol_json,
+                meta_json,
+                bloat_json,
+                tree_gzip,
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_snapshot(&self, id: &str) -> Result<ScanSnapshot, DbError> {
+        #[allow(clippy::type_complexity)]
+        let row_opt: Option<(
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            f64,
+            String,
+            String,
+            String,
+            String,
+            Vec<u8>,
+        )> = {
+            let conn = self.conn.lock().expect("database mutex poisoned");
+            conn.query_row(
+                "SELECT id, created_at, volume_path, root_path, total_bytes, total_allocated,
+                        total_files, total_dirs, duration_secs, COALESCE(extensions_json, ''),
+                        COALESCE(volume_info_json, ''), COALESCE(meta_json, ''),
+                        COALESCE(bloat_json, ''), tree_gzip
+                 FROM snapshots
+                 WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                        row.get(12)?,
+                        row.get(13)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+
+        let (
+            snap_id,
+            created_at,
+            volume_path,
+            root_path,
+            total_bytes,
+            total_allocated,
+            total_files,
+            total_dirs,
+            duration_secs,
+            exts_json,
+            vol_json,
+            meta_json,
+            bloat_json,
+            tree_gzip,
+        ) = row_opt.ok_or_else(|| DbError::NotFound(format!("snapshot not found: {id}")))?;
+
+        let extensions: Vec<ExtensionStat> = if exts_json.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&exts_json).unwrap_or_default()
+        };
+        let volume_info: Option<VolumeInfo> = if vol_json.is_empty() {
+            None
+        } else {
+            serde_json::from_str(&vol_json).ok()
+        };
+        let meta: SnapshotMeta = if meta_json.is_empty() {
+            SnapshotMeta::default()
+        } else {
+            serde_json::from_str(&meta_json).unwrap_or_default()
+        };
+        let bloat_report: BloatReport = if bloat_json.is_empty() {
+            BloatReport::default()
+        } else {
+            serde_json::from_str(&bloat_json).unwrap_or_default()
+        };
+
+        let tree = read_tree_gzip(tree_gzip.as_slice())?;
+
+        Ok(ScanSnapshot {
+            id: snap_id,
+            created_at,
+            volume_path,
+            root_path,
+            total_bytes: i64_to_u64(total_bytes),
+            total_allocated: i64_to_u64(total_allocated),
+            total_files: i64_to_u64(total_files),
+            total_dirs: i64_to_u64(total_dirs),
+            duration_secs,
+            recycle_bytes: meta.recycle_bytes,
+            syno_meta_bytes: meta.syno_meta_bytes,
+            hardlink_saved_bytes: meta.hardlink_saved_bytes,
+            inaccessible_dirs: meta.inaccessible_dirs,
+            access_errors: meta.access_errors,
+            extensions,
+            volume_info,
+            btrfs_info: meta.btrfs_info,
+            bloat_report,
+            tree: Arc::new(tree),
+        })
+    }
+
+    pub fn list_snapshots(&self, limit: usize) -> Result<Vec<SnapshotSummary>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, volume_path, root_path, total_bytes, total_allocated,
+                    total_files, total_dirs, duration_secs, COALESCE(meta_json, '')
+             FROM snapshots
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([normalize_limit(limit)], map_summary_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn latest_snapshot_for_root(
+        &self,
+        root_path: &str,
+    ) -> Result<Option<SnapshotSummary>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let summary = conn
+            .query_row(
+                "SELECT id, created_at, volume_path, root_path, total_bytes, total_allocated,
+                        total_files, total_dirs, duration_secs, COALESCE(meta_json, '')
+                 FROM snapshots
+                 WHERE root_path = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                [root_path],
+                map_summary_row,
+            )
+            .optional()?;
+        Ok(summary)
+    }
+
+    pub fn delete_snapshot(&self, id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute("DELETE FROM snapshots WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn prune_retention(&self, max_days: i32, max_count: i32) -> Result<u64, DbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut deleted: u64 = 0;
+
+        if max_days > 0 {
+            let cutoff_secs = now_unix_secs().saturating_sub(i64::from(max_days) * 86_400);
+            let cutoff = unix_to_rfc3339(cutoff_secs);
+            deleted += tx.execute("DELETE FROM snapshots WHERE created_at < ?1", [cutoff])? as u64;
+        }
+
+        if max_count > 0 {
+            deleted += tx.execute(
+                "DELETE FROM snapshots WHERE id NOT IN (
+                    SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT ?1
+                 )",
+                [i64::from(max_count)],
+            )? as u64;
+        }
+
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn compare_snapshots(
+        &self,
+        base_id: &str,
+        target_id: &str,
+    ) -> Result<ComparisonResult, DbError> {
+        let base = self.get_snapshot(base_id)?;
+        let target = self.get_snapshot(target_id)?;
+        Ok(crate::diff::diff_snapshots(&base, &target))
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<ScanSchedule>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, path, frequency, hour, minute, weekday, enabled,
+                    COALESCE(last_run_at, ''), COALESCE(next_run_at, ''),
+                    COALESCE(last_status, ''), COALESCE(last_error, ''), created_at
+             FROM schedules
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], map_schedule_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_schedule(&self, id: &str) -> Result<ScanSchedule, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let sched = conn
+            .query_row(
+                "SELECT id, path, frequency, hour, minute, weekday, enabled,
+                        COALESCE(last_run_at, ''), COALESCE(next_run_at, ''),
+                        COALESCE(last_status, ''), COALESCE(last_error, ''), created_at
+                 FROM schedules
+                 WHERE id = ?1",
+                [id],
+                map_schedule_row,
+            )
+            .optional()?;
+        sched.ok_or_else(|| DbError::NotFound(format!("schedule not found: {id}")))
+    }
+
+    pub fn save_schedule(&self, schedule: &mut ScanSchedule) -> Result<(), DbError> {
+        if schedule.id.is_empty() {
+            schedule.id = new_uuid_v4();
+        }
+        if schedule.created_at.is_empty() {
+            schedule.created_at = now_rfc3339();
+        }
+        let enabled_int: i64 = if schedule.enabled { 1 } else { 0 };
+        let last_run = schedule.last_run_at.as_deref().unwrap_or("");
+        let next_run = schedule.next_run_at.as_deref().unwrap_or("");
+
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO schedules (
+                id, path, frequency, hour, minute, weekday, enabled,
+                last_run_at, next_run_at, last_status, last_error, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(id) DO UPDATE SET
+                path = excluded.path,
+                frequency = excluded.frequency,
+                hour = excluded.hour,
+                minute = excluded.minute,
+                weekday = excluded.weekday,
+                enabled = excluded.enabled,
+                last_run_at = excluded.last_run_at,
+                next_run_at = excluded.next_run_at,
+                last_status = excluded.last_status,
+                last_error = excluded.last_error",
+            params![
+                schedule.id,
+                schedule.path,
+                schedule.frequency,
+                schedule.hour,
+                schedule.minute,
+                schedule.weekday,
+                enabled_int,
+                last_run,
+                next_run,
+                schedule.last_status,
+                schedule.last_error,
+                schedule.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute("DELETE FROM schedules WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, DbError> {
+        let raw = self.get_kv("app_settings")?;
+        let Some(raw) = raw else {
+            return Ok(AppSettings::default());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), DbError> {
+        let raw = serde_json::to_string(settings)?;
+        self.set_kv("app_settings", &raw)
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let val = conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    pub fn get_cached_hash(
+        &self,
+        path: &str,
+        size: u64,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+        algo: &str,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let digest = conn
+            .query_row(
+                "SELECT digest FROM file_hashes
+                 WHERE path = ?1 AND algo = ?2 AND size = ?3 AND mtime_sec = ?4 AND mtime_nsec = ?5",
+                params![
+                    path,
+                    algo,
+                    u64_to_i64(size),
+                    mtime_sec,
+                    i64::from(mtime_nsec)
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(digest)
+    }
+
+    pub fn put_cached_hashes(&self, rows: &[CachedHashRow]) -> Result<(), DbError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO file_hashes (path, algo, size, mtime_sec, mtime_nsec, digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(path, algo) DO UPDATE SET
+                     size = excluded.size,
+                     mtime_sec = excluded.mtime_sec,
+                     mtime_nsec = excluded.mtime_nsec,
+                     digest = excluded.digest",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.path,
+                    row.algo,
+                    u64_to_i64(row.size),
+                    row.mtime_sec,
+                    i64::from(row.mtime_nsec),
+                    row.digest,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn invalidate_path_prefix(&self, prefix: &str) -> Result<u64, DbError> {
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let clean = if prefix.bytes().all(|b| b == b'/') {
+            "/"
+        } else {
+            prefix.trim_end_matches('/')
+        };
+        // Byte-range [clean + "/", clean + "0") covers children under clean without LIKE wildcard hazards
+        // because ASCII '/' (0x2F) immediately precedes '0' (0x30).
+        let (child_start, child_end) = if clean == "/" {
+            ("/".to_string(), "0".to_string())
+        } else {
+            (format!("{clean}/"), format!("{clean}0"))
+        };
+
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM file_hashes WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            params![clean, child_start, child_end],
+        )?;
+        Ok(deleted as u64)
+    }
+
+    pub fn append_journal(&self, entry: &JournalEntry) -> Result<i64, DbError> {
+        let created_at = if entry.created_at.is_empty() {
+            now_rfc3339()
+        } else {
+            entry.created_at.clone()
+        };
+        let dry_run_int: i64 = if entry.dry_run { 1 } else { 0 };
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO remediation_journal (
+                created_at, action, dry_run, group_id, keeper_path, target_path,
+                dest_path, logical_bytes, physical_freed_bytes, status, error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                created_at,
+                entry.action,
+                dry_run_int,
+                entry.group_id,
+                entry.keeper_path,
+                entry.target_path,
+                entry.dest_path,
+                u64_to_i64(entry.logical_bytes),
+                u64_to_i64(entry.physical_freed_bytes),
+                entry.status,
+                entry.error,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_journal(&self, limit: usize) -> Result<Vec<JournalEntry>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, action, dry_run, group_id, keeper_path, target_path,
+                    dest_path, logical_bytes, physical_freed_bytes, status, error
+             FROM remediation_journal
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([normalize_limit(limit)], |row| {
+            let dry_run_int: i64 = row.get(3)?;
+            Ok(JournalEntry {
+                id: Some(row.get(0)?),
+                created_at: row.get(1)?,
+                action: row.get(2)?,
+                dry_run: dry_run_int != 0,
+                group_id: row.get(4)?,
+                keeper_path: row.get(5)?,
+                target_path: row.get(6)?,
+                dest_path: row.get(7)?,
+                logical_bytes: i64_to_u64(row.get(8)?),
+                physical_freed_bytes: i64_to_u64(row.get(9)?),
+                status: row.get(10)?,
+                error: row.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+    use crate::models::{
+        AccessError, AlertConfig, BloatCategory, BloatEntry, BloatReport, BtrfsInfo, ExtensionStat,
+        SharedFolder, VolumeInfo,
+    };
+    use crate::tree::{ArenaNode, DirCounts, NodeId, ScanTree, ScanTreeBuilder};
+
+    fn build_sample_tree(children: &[(&str, bool, u64, i64)]) -> ScanTree {
+        let mut b = ScanTreeBuilder::default();
+        let root_id = NodeId(0);
+        let (r_off, r_len) = b.push_name(b"media");
+        let total: u64 = children.iter().map(|(_, _, sz, _)| *sz).sum();
+        let file_count = children.iter().filter(|(_, is_dir, _, _)| !*is_dir).count() as u64;
+        let dir_count = children.iter().filter(|(_, is_dir, _, _)| *is_dir).count() as u64;
+        b.nodes.push(ArenaNode::new(
+            true,
+            total,
+            total,
+            100,
+            0,
+            1,
+            0,
+            r_off,
+            r_len,
+            NodeId::NONE,
+            false,
+            false,
+            false,
+            false,
+        ));
+        b.dir_counts.insert(
+            root_id.0,
+            DirCounts {
+                files: file_count,
+                dirs: dir_count,
+            },
+        );
+        for (idx, (name, is_dir, sz, mtime)) in children.iter().enumerate() {
+            let cid = NodeId(b.nodes.len() as u32);
+            let (off, len) = b.push_name(name.as_bytes());
+            b.nodes.push(ArenaNode::new(
+                *is_dir,
+                *sz,
+                *sz,
+                *mtime,
+                0,
+                (idx + 2) as u64,
+                0,
+                off,
+                len,
+                root_id,
+                false,
+                false,
+                false,
+                false,
+            ));
+            if *is_dir {
+                let (s_off, s_len) = b.push_name(b"item.bin");
+                b.nodes.push(ArenaNode::new(
+                    false,
+                    *sz,
+                    *sz,
+                    *mtime,
+                    0,
+                    (idx + 100) as u64,
+                    0,
+                    s_off,
+                    s_len,
+                    cid,
+                    false,
+                    false,
+                    false,
+                    false,
+                ));
+                b.dir_counts.insert(cid.0, DirCounts { files: 1, dirs: 0 });
+            }
+        }
+        b.finish()
+    }
+
+    fn make_sample_snapshot(
+        id: &str,
+        created_at: &str,
+        root_path: &str,
+        tree: ScanTree,
+    ) -> ScanSnapshot {
+        let total_bytes = if tree.is_empty() {
+            0
+        } else {
+            tree.node(tree.root_id()).size
+        };
+        let counts = if tree.is_empty() {
+            DirCounts::default()
+        } else {
+            tree.dir_counts(tree.root_id())
+        };
+        ScanSnapshot {
+            id: id.to_string(),
+            created_at: created_at.to_string(),
+            volume_path: "/volume1".to_string(),
+            root_path: root_path.to_string(),
+            total_bytes,
+            total_allocated: total_bytes,
+            total_files: counts.files,
+            total_dirs: counts.dirs,
+            duration_secs: 0.42,
+            recycle_bytes: 128,
+            syno_meta_bytes: 64,
+            hardlink_saved_bytes: 512,
+            inaccessible_dirs: 1,
+            access_errors: vec![AccessError {
+                path: format!("{root_path}/secret"),
+                error: "permission denied".to_string(),
+            }],
+            extensions: vec![ExtensionStat {
+                ext: ".mkv".to_string(),
+                size: total_bytes,
+                allocated: total_bytes,
+                count: counts.files.max(1),
+                percentage: 100.0,
+            }],
+            volume_info: Some(VolumeInfo {
+                id: "volume1".to_string(),
+                name: "Volume 1".to_string(),
+                mount_path: "/volume1".to_string(),
+                total_bytes: 10_000,
+                used_bytes: 5_000,
+                free_bytes: 5_000,
+                percent_used: 50.0,
+                filesystem_type: "btrfs".to_string(),
+                is_synology: true,
+                shares: vec![SharedFolder {
+                    name: "media".to_string(),
+                    path: "/volume1/media".to_string(),
+                    is_recycle: false,
+                }],
+            }),
+            btrfs_info: Some(BtrfsInfo {
+                is_btrfs: true,
+                mount_point: "/volume1".to_string(),
+                mount_options: "rw,compress=zstd:1".to_string(),
+                compression: "zstd".to_string(),
+                subvolume: "@".to_string(),
+                unaccounted_gap: 1024,
+            }),
+            bloat_report: BloatReport {
+                entries: vec![BloatEntry {
+                    category: BloatCategory::RecycleBin,
+                    logical_bytes: 128,
+                    allocated_bytes: 4096,
+                    file_count: 1,
+                    paths: vec![format!("{root_path}/#recycle")],
+                }],
+                stale_bytes: 2048,
+                stale_files: 3,
+                stale_access_days: 365,
+            },
+            tree: Arc::new(tree),
+        }
+    }
+
+    #[test]
+    fn snapshot_round_trip_preserves_tree_bloat_top_children_and_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path()).unwrap();
+
+        let tree =
+            build_sample_tree(&[("movies", true, 4096, 100), ("notes.txt", false, 512, 100)]);
+        let snap = make_sample_snapshot("snap-1", "2026-12-03T18:00:00Z", "/volume1/media", tree);
+
+        let saved_id = db.save_snapshot(&snap).unwrap();
+        assert_eq!(saved_id, "snap-1");
+
+        let loaded = db.get_snapshot("snap-1").unwrap();
+        assert_eq!(loaded.id, "snap-1");
+        assert_eq!(loaded.total_bytes, 4608);
+        assert_eq!(loaded.recycle_bytes, 128);
+        assert_eq!(loaded.syno_meta_bytes, 64);
+        assert_eq!(loaded.hardlink_saved_bytes, 512);
+        assert_eq!(loaded.inaccessible_dirs, 1);
+        assert_eq!(loaded.access_errors.len(), 1);
+        assert_eq!(loaded.extensions.len(), 1);
+        assert_eq!(loaded.extensions[0].ext, ".mkv");
+        assert_eq!(
+            loaded.volume_info.as_ref().unwrap().filesystem_type,
+            "btrfs"
+        );
+        assert_eq!(loaded.btrfs_info.as_ref().unwrap().compression, "zstd");
+        assert_eq!(
+            loaded
+                .bloat_report
+                .get(BloatCategory::RecycleBin)
+                .unwrap()
+                .allocated_bytes,
+            4096
+        );
+        assert_eq!(loaded.bloat_report.stale_bytes, 2048);
+        assert_eq!(loaded.tree.len(), snap.tree.len());
+        assert_eq!(loaded.tree.children(loaded.tree.root_id()).len(), 2);
+
+        let summaries = db.list_snapshots(10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].top_children.len(), 1);
+        assert_eq!(summaries[0].top_children[0].name, "movies");
+        assert_eq!(summaries[0].top_children[0].size, 4096);
+    }
+
+    #[test]
+    fn snapshot_delete_latest_for_root_and_prune_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path()).unwrap();
+
+        for i in 0..5 {
+            let ts = format!("2026-12-03T1{i}:00:00Z");
+            let tree = build_sample_tree(&[("sub", true, (i + 1) as u64 * 100, 100)]);
+            let snap = make_sample_snapshot(&format!("s-{i}"), &ts, "/volume1/media", tree);
+            db.save_snapshot(&snap).unwrap();
+        }
+        let other = make_sample_snapshot(
+            "other-1",
+            "2026-12-03T19:00:00Z",
+            "/volume1/docs",
+            build_sample_tree(&[("doc.pdf", false, 50, 100)]),
+        );
+        db.save_snapshot(&other).unwrap();
+
+        let latest_media = db
+            .latest_snapshot_for_root("/volume1/media")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest_media.id, "s-4");
+        assert!(
+            db.latest_snapshot_for_root("/volume1/missing")
+                .unwrap()
+                .is_none()
+        );
+
+        db.delete_snapshot("other-1").unwrap();
+        assert!(matches!(
+            db.get_snapshot("other-1"),
+            Err(DbError::NotFound(_))
+        ));
+
+        let pruned = db.prune_retention(0, 2).unwrap();
+        assert_eq!(pruned, 3);
+        let remaining = db.list_snapshots(10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, "s-4");
+        assert_eq!(remaining[1].id, "s-3");
+
+        // Age-based pruning removes ancient timestamps while keeping recent ones.
+        let ancient = make_sample_snapshot(
+            "ancient",
+            "2000-01-01T00:00:00Z",
+            "/volume1/media",
+            build_sample_tree(&[("old.bin", false, 10, 10)]),
+        );
+        db.save_snapshot(&ancient).unwrap();
+        let aged_out = db.prune_retention(30, 0).unwrap();
+        assert_eq!(aged_out, 1);
+        assert!(matches!(
+            db.get_snapshot("ancient"),
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn compare_snapshots_persisted_in_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path()).unwrap();
+
+        let s1 = make_sample_snapshot(
+            "b1",
+            "2026-12-03T10:00:00Z",
+            "/volume1/media",
+            build_sample_tree(&[("a.mkv", false, 100, 10), ("b.mkv", false, 200, 10)]),
+        );
+        let s2 = make_sample_snapshot(
+            "t1",
+            "2026-12-03T11:00:00Z",
+            "/volume1/media",
+            build_sample_tree(&[("b.mkv", false, 250, 20), ("c.mkv", false, 300, 20)]),
+        );
+        db.save_snapshot(&s1).unwrap();
+        db.save_snapshot(&s2).unwrap();
+
+        let cmp = db.compare_snapshots("b1", "t1").unwrap();
+        assert_eq!(cmp.net_bytes_diff, 250);
+        assert_eq!(cmp.created_count, 1);
+        assert_eq!(cmp.deleted_count, 1);
+        assert_eq!(cmp.modified_count, 1);
+        assert_eq!(cmp.created_files[0].name, "c.mkv");
+        assert_eq!(cmp.deleted_files[0].name, "a.mkv");
+        assert_eq!(cmp.modified_files[0].name, "b.mkv");
+    }
+
+    #[test]
+    fn opens_and_migrates_legacy_v120_sqlite_schema_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_db_path = dir.path().join("syndirstat.db");
+
+        {
+            let conn = Connection::open(&legacy_db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE snapshots (
+                    id TEXT PRIMARY KEY,
+                    created_at DATETIME NOT NULL,
+                    volume_path TEXT NOT NULL,
+                    root_path TEXT NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    total_allocated INTEGER NOT NULL,
+                    total_files INTEGER NOT NULL,
+                    total_dirs INTEGER NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    extensions_json TEXT,
+                    volume_info_json TEXT,
+                    meta_json TEXT,
+                    tree_gzip BLOB NOT NULL
+                );
+                CREATE TABLE settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE schedules (
+                    id TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    frequency TEXT NOT NULL,
+                    hour INTEGER NOT NULL DEFAULT 3,
+                    minute INTEGER NOT NULL DEFAULT 0,
+                    weekday INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT DEFAULT '',
+                    next_run_at TEXT DEFAULT '',
+                    last_status TEXT DEFAULT '',
+                    last_error TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+
+            let legacy_tree = br#"{"name":"media","is_dir":true,"size":1024,"allocated":4096,"mtime":1700000000,"files":1,"dirs":0,"children":[{"name":"old.mkv","is_dir":false,"size":1024,"allocated":4096,"mtime":1700000000,"ext":".mkv"}]}"#;
+            let mut gz = Vec::new();
+            {
+                let mut enc = GzEncoder::new(&mut gz, Compression::fast());
+                enc.write_all(legacy_tree).unwrap();
+                enc.finish().unwrap();
+            }
+            conn.execute(
+                "INSERT INTO snapshots (id, created_at, volume_path, root_path, total_bytes, total_allocated, total_files, total_dirs, duration_secs, extensions_json, volume_info_json, meta_json, tree_gzip) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    "legacy-1",
+                    "2026-11-01T12:00:00Z",
+                    "/volume1",
+                    "/volume1/media",
+                    1024i64,
+                    4096i64,
+                    1i64,
+                    0i64,
+                    1.25f64,
+                    r#"[{"ext":".mkv","size":1024,"allocated":4096,"count":1,"percentage":100.0}]"#,
+                    "",
+                    r#"{"recycle_bytes":0,"syno_meta_bytes":0,"hardlink_saved_bytes":0,"inaccessible_dirs":0,"top_children":[{"name":"sub","size":1024,"allocated":4096}]}"#,
+                    gz,
+                ],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)",
+                [r#"{"retention_days":45,"max_snapshots":15,"theme":"light","treemap_shading":"flat","treemap_color_by":"depth","min_rect_size":12,"skip_snapshots":true,"one_filesystem":true}"#],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO schedules (id, path, frequency, hour, minute, weekday, enabled, created_at) VALUES ('sched-1', '/volume1/media', 'daily', 4, 15, 0, 1, '2026-11-01T12:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::new(dir.path()).unwrap();
+        drop(db);
+        let db = Database::new(dir.path()).unwrap();
+
+        let snap = db.get_snapshot("legacy-1").unwrap();
+        assert_eq!(snap.root_path, "/volume1/media");
+        assert_eq!(snap.total_bytes, 1024);
+        assert!(snap.bloat_report.entries.is_empty());
+        assert_eq!(snap.tree.children(snap.tree.root_id()).len(), 1);
+
+        let settings = db.get_settings().unwrap();
+        assert_eq!(settings.retention_days, 45);
+        assert_eq!(settings.theme, "light");
+        assert!(settings.scan_dsm_internals);
+        assert_eq!(settings.stale_access_days, 365);
+
+        let scheds = db.list_schedules().unwrap();
+        assert_eq!(scheds.len(), 1);
+        assert_eq!(scheds[0].id, "sched-1");
+        assert!(scheds[0].enabled);
+    }
+
+    #[test]
+    fn schedules_settings_and_kv_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path()).unwrap();
+
+        let defaults = db.get_settings().unwrap();
+        assert_eq!(defaults.retention_days, 30);
+        assert!(defaults.scan_dsm_internals);
+        assert_eq!(defaults.stale_access_days, 365);
+
+        let updated = AppSettings {
+            retention_days: 60,
+            max_snapshots: 40,
+            theme: "light".to_string(),
+            treemap_shading: "flat".to_string(),
+            treemap_color_by: "class".to_string(),
+            min_rect_size: 16,
+            skip_snapshots: false,
+            one_filesystem: false,
+            scan_dsm_internals: false,
+            stale_access_days: 180,
+            exclude_patterns: vec!["node_modules".to_string()],
+            alerts: AlertConfig {
+                webhook_url: "https://hooks.example.test/x".to_string(),
+                volume_percent_threshold: 85,
+                growth_gb_threshold: 25,
+            },
+        };
+        db.save_settings(&updated).unwrap();
+        assert_eq!(db.get_settings().unwrap(), updated);
+
+        // Corrupt JSON falls back gracefully to defaults.
+        db.set_kv("app_settings", "{not-json").unwrap();
+        assert_eq!(db.get_settings().unwrap(), AppSettings::default());
+
+        assert_eq!(db.get_kv("access_auth").unwrap(), None);
+        db.set_kv("access_auth", "secret").unwrap();
+        assert_eq!(
+            db.get_kv("access_auth").unwrap(),
+            Some("secret".to_string())
+        );
+        db.set_kv("access_auth", "updated").unwrap();
+        assert_eq!(
+            db.get_kv("access_auth").unwrap(),
+            Some("updated".to_string())
+        );
+        db.delete_kv("access_auth").unwrap();
+        assert_eq!(db.get_kv("access_auth").unwrap(), None);
+
+        let mut sched = ScanSchedule {
+            path: "/volume1/media".to_string(),
+            frequency: "weekly".to_string(),
+            hour: 2,
+            minute: 30,
+            weekday: 1,
+            enabled: true,
+            ..ScanSchedule::default()
+        };
+        db.save_schedule(&mut sched).unwrap();
+        assert!(!sched.id.is_empty());
+        assert!(!sched.created_at.is_empty());
+
+        let loaded = db.get_schedule(&sched.id).unwrap();
+        assert_eq!(loaded.frequency, "weekly");
+        assert!(loaded.enabled);
+
+        sched.last_status = "ok".to_string();
+        db.save_schedule(&mut sched).unwrap();
+        assert_eq!(db.list_schedules().unwrap()[0].last_status, "ok");
+
+        db.delete_schedule(&sched.id).unwrap();
+        assert!(matches!(
+            db.get_schedule(&sched.id),
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn cached_hashes_hit_miss_and_prefix_invalidation_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path()).unwrap();
+
+        db.put_cached_hashes(&[]).unwrap();
+
+        let rows = vec![
+            CachedHashRow {
+                path: "/vol/a/file.bin".to_string(),
+                size: 1024,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 123_456,
+                algo: "blake3".to_string(),
+                digest: "deadbeef".to_string(),
+            },
+            CachedHashRow {
+                path: "/vol/a".to_string(),
+                size: 64,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 0,
+                algo: "blake3".to_string(),
+                digest: "exactpath".to_string(),
+            },
+            CachedHashRow {
+                path: "/vol/ab/file.bin".to_string(),
+                size: 1024,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 123_456,
+                algo: "blake3".to_string(),
+                digest: "cafebabe".to_string(),
+            },
+            CachedHashRow {
+                path: "/vol/a%/wild.bin".to_string(),
+                size: 512,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 0,
+                algo: "blake3".to_string(),
+                digest: "percentdir".to_string(),
+            },
+            CachedHashRow {
+                path: "/vol/a_b/other.bin".to_string(),
+                size: 512,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 0,
+                algo: "blake3".to_string(),
+                digest: "underscoredir".to_string(),
+            },
+        ];
+        db.put_cached_hashes(&rows).unwrap();
+
+        assert_eq!(
+            db.get_cached_hash("/vol/a/file.bin", 1024, 1_700_000_000, 123_456, "blake3")
+                .unwrap(),
+            Some("deadbeef".to_string())
+        );
+        assert_eq!(
+            db.get_cached_hash("/vol/a/file.bin", 1024, 1_700_000_000, 999_999, "blake3")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_hash("/vol/a/file.bin", 1024, 1_700_000_000, 123_456, "sha256")
+                .unwrap(),
+            None
+        );
+
+        let cleared = db.invalidate_path_prefix("/vol/a/").unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(
+            db.get_cached_hash("/vol/a/file.bin", 1024, 1_700_000_000, 123_456, "blake3")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_hash("/vol/a", 64, 1_700_000_000, 0, "blake3")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_hash("/vol/ab/file.bin", 1024, 1_700_000_000, 123_456, "blake3")
+                .unwrap(),
+            Some("cafebabe".to_string())
+        );
+
+        let cleared_pct = db.invalidate_path_prefix("/vol/a%").unwrap();
+        assert_eq!(cleared_pct, 1);
+        assert_eq!(
+            db.get_cached_hash("/vol/a_b/other.bin", 512, 1_700_000_000, 0, "blake3")
+                .unwrap(),
+            Some("underscoredir".to_string())
+        );
+
+        assert_eq!(db.invalidate_path_prefix("/").unwrap(), 2);
+        assert_eq!(
+            db.get_cached_hash("/vol/ab/file.bin", 1024, 1_700_000_000, 123_456, "blake3")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn journal_appends_and_lists_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path()).unwrap();
+
+        let e1 = JournalEntry {
+            id: None,
+            created_at: "2026-12-03T18:00:00Z".to_string(),
+            action: "recycle".to_string(),
+            dry_run: true,
+            group_id: "g1".to_string(),
+            keeper_path: "/volume1/photo/a.jpg".to_string(),
+            target_path: "/volume1/Downloads/a.jpg".to_string(),
+            dest_path: Some("/volume1/Downloads/#recycle/a.jpg".to_string()),
+            logical_bytes: 4096,
+            physical_freed_bytes: 0,
+            status: "dry_run".to_string(),
+            error: None,
+        };
+        let e2 = JournalEntry {
+            id: None,
+            created_at: "2026-12-03T18:00:01Z".to_string(),
+            action: "reflink".to_string(),
+            dry_run: false,
+            group_id: "g2".to_string(),
+            keeper_path: "/volume1/photo/b.jpg".to_string(),
+            target_path: "/volume1/backup/b.jpg".to_string(),
+            dest_path: None,
+            logical_bytes: 8192,
+            physical_freed_bytes: 8192,
+            status: "ok".to_string(),
+            error: None,
+        };
+
+        let id1 = db.append_journal(&e1).unwrap();
+        let id2 = db.append_journal(&e2).unwrap();
+        assert!(id2 > id1);
+
+        let entries = db.list_journal(10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, Some(id2));
+        assert_eq!(entries[0].action, "reflink");
+        assert!(!entries[0].dry_run);
+        assert_eq!(entries[0].physical_freed_bytes, 8192);
+        assert_eq!(entries[1].id, Some(id1));
+        assert_eq!(entries[1].action, "recycle");
+        assert!(entries[1].dry_run);
+        assert_eq!(
+            entries[1].dest_path.as_deref(),
+            Some("/volume1/Downloads/#recycle/a.jpg")
+        );
+    }
+
+    #[test]
+    fn wal_mode_enabled_and_new_unchecked_for_test_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+        assert_eq!(db.db_path(), dir.path().join("syndirstat.db"));
+        let mode: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+}

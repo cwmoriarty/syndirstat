@@ -1,0 +1,3 @@
+#!/bin/sh
+# SynDirStat postupgrade script
+exit 0

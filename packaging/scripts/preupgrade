@@ -1,0 +1,7 @@
+#!/bin/sh
+# SynDirStat preupgrade script - preserves /var/packages/syn-dirstat/var
+SSS="/var/packages/syn-dirstat/scripts/start-stop-status"
+if [ -x "${SSS}" ]; then
+    "${SSS}" stop
+fi
+exit 0

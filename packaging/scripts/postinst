@@ -1,0 +1,3 @@
+#!/bin/sh
+# SynDirStat postinst - runs as package user, no root ops needed
+exit 0

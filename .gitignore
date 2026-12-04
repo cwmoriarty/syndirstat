@@ -1,0 +1,15 @@
+# Build outputs
+/build/
+/target/
+*.tmp
+__pycache__/
+*.pyc
+
+# Node modules and web build outputs
+node_modules/
+/web/node_modules/
+/web/dist/
+.DS_Store
+
+# SDD scratch workspace
+.superpowers/

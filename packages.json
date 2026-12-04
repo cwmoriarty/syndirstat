@@ -1,0 +1,54 @@
+{
+  "packages": [
+    {
+      "package": "syn-dirstat",
+      "version": "2.0.0-0001",
+      "dname": "SynDirStat",
+      "name": "SynDirStat",
+      "desc": "Storage visualizer and Btrfs duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds duplicate files and folders with LBA-sorted reads, and reclaims space via Btrfs reflink or #recycle.",
+      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-2.0.0.spk",
+      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v2.0.0/syn-dirstat-all-2.0.0.spk",
+      "md5": "c67a32b5524fc22f72a008de830897d2",
+      "sha256": "8cc46c5bcf962cb8e70bcfe563f24e09e8d859552648ff6bdd10701cb3b54805",
+      "size": 6830080,
+      "icon": "https://cpan.zip/packages/syndirstat/icon_256.png",
+      "thumbnail": [
+        "https://cpan.zip/packages/syndirstat/icon_72.png",
+        "https://cpan.zip/packages/syndirstat/icon_256.png"
+      ],
+      "thumbnail_retina": [
+        "https://cpan.zip/packages/syndirstat/icon_256.png"
+      ],
+      "qinst": true,
+      "qupgrade": true,
+      "qstart": true,
+      "startable": "yes",
+      "type": 0,
+      "category": "Utilities",
+      "beta": false,
+      "deppkgs": null,
+      "conflictpkgs": null,
+      "depsers": null,
+      "maintainer": "cwmoriarty",
+      "maintainer_url": "https://github.com/cwmoriarty",
+      "distributor": "cwmoriarty",
+      "distributor_url": "https://cpan.zip/",
+      "changelog": "2.0.0-0001: Rebuilt on a static Rust workspace (< 150 MB RSS) with rotational LBA anti-thrash scheduling, DSM Bloat Radar, whole-folder duplicate rollup, Keep-Rule ranking, and Btrfs reflink / #recycle remediation.",
+      "arch": [
+        "noarch",
+        "all",
+        "x86_64",
+        "arm64",
+        "rtd1296",
+        "rtd1619b",
+        "geminilake",
+        "apollolake",
+        "denverton",
+        "broadwell",
+        "broadwellnk",
+        "v1000",
+        "r1000"
+      ]
+    }
+  ]
+}
