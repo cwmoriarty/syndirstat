@@ -2378,10 +2378,12 @@ mod tests {
         let probe = dir.path().join("probe.bin");
         write_bytes(&probe, b"probe");
         if let Err(err) = xattr::set(&probe, "user.syndirstat.test", b"ok")
-            && matches!(
-                err.raw_os_error(),
-                Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EROFS | libc::EACCES)
-            )
+            && err.raw_os_error().is_some_and(|code| {
+                code == libc::ENOTSUP
+                    || code == libc::EOPNOTSUPP
+                    || code == libc::EROFS
+                    || code == libc::EACCES
+            })
         {
             return;
         }

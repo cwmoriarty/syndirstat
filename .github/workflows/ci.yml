@@ -1,0 +1,100 @@
+name: CI & Container Publish
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  verify-and-package:
+    name: Test, Cross-Compile & Verify SPKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Rust & musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - name: Setup Zig
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild and cargo-deny
+        run: cargo install cargo-zigbuild cargo-deny --locked
+
+      - name: Build Web UI
+        run: |
+          cd web
+          npm ci
+          npm run build
+
+      - name: Run Rust Tests, Clippy & License Check
+        run: |
+          cargo fmt --check
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo deny check licenses
+
+      - name: Build Static musl Binaries & DSM 7 SPKs
+        run: |
+          chmod +x scripts/*.sh packaging/scripts/*
+          ./scripts/build.sh
+          ./scripts/package.sh
+          for spk in packages/syndirstat/*.spk; do
+            tar -tf "$spk" | grep -q "INFO"
+            tar -tf "$spk" | grep -q "package.tgz"
+            tar -tf "$spk" | grep -q "scripts/start-stop-status"
+            tar -tf "$spk" | grep -q "conf/privilege"
+          done
+
+  docker-ghcr:
+    name: Build & Push Multi-Arch GHCR Image
+    needs: verify-and-package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ghcr.io/cwmoriarty/syndirstat
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/cwmoriarty/syndirstat:2.0.0
+            ghcr.io/cwmoriarty/syndirstat:latest

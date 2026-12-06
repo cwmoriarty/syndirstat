@@ -11,6 +11,7 @@ echo "======================================================"
 # Sync application source (root-anchored excludes keep web/index.html intact)
 rsync -av --delete \
   --exclude '/.git' \
+  --exclude '/.github' \
   --exclude '/.superpowers' \
   --exclude 'node_modules' \
   --exclude '__pycache__' \
