@@ -5,7 +5,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPAN_REPO="/Users/cwm/Documents/dev/cwmoriarty"
 
 echo "======================================================"
-echo " Syncing SynDirStat v2.0.0 to distribution repo (${CPAN_REPO})"
+echo " Syncing SynDirStat v3.0.0 to distribution repo (${CPAN_REPO})"
 echo "======================================================"
 
 # Sync application source (root-anchored excludes keep web/index.html intact)
@@ -38,7 +38,7 @@ git add packages.json index.html packages/syndirstat/ repository/ syndirstat/ ru
 if git diff --staged --quiet; then
     echo ">>> Everything in ${CPAN_REPO} is already up to date with origin/main."
 else
-    git commit -m "Update SynDirStat v2.0.0 distribution and packages"
+    git commit -m "Update SynDirStat v3.0.0 distribution and packages"
     git push origin main
     echo ">>> Pushed updates to GitHub (cwmoriarty/cwmoriarty)."
 fi

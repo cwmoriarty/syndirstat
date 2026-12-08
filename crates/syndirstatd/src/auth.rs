@@ -23,6 +23,8 @@ const PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MIN_PASSWORD_LEN: usize = 6;
 const MAX_FAILURES: u32 = 8;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+const FAIL_PRUNE_THRESHOLD: usize = 256;
+const MAX_FAIL_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredAuth {
@@ -31,10 +33,21 @@ struct StoredAuth {
     iterations: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FailState {
     count: u32,
     until: Option<Instant>,
+    last_seen: Instant,
+}
+
+impl Default for FailState {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            until: None,
+            last_seen: Instant::now(),
+        }
+    }
 }
 
 pub struct AuthManager {
@@ -105,6 +118,13 @@ impl AuthManager {
         got.len() == want.len() && bool::from(got.ct_eq(&want))
     }
 
+    pub async fn verify_async(self: &Arc<Self>, password: String) -> Result<bool, String> {
+        let auth = Arc::clone(self);
+        tokio::task::spawn_blocking(move || auth.verify(&password))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub fn set_password(&self, password: &str) -> Result<(), String> {
         if password.is_empty() {
             if let Some(ref db) = self.db {
@@ -131,12 +151,23 @@ impl AuthManager {
         Ok(())
     }
 
+    pub async fn set_password_async(self: &Arc<Self>, password: String) -> Result<(), String> {
+        let auth = Arc::clone(self);
+        tokio::task::spawn_blocking(move || auth.set_password(&password))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
     fn rotate_secret(&self) {
         let next = random_bytes(32);
         if let Some(ref db) = self.db {
             let _ = db.set_kv(SESSION_SECRET_KEY, &hex_encode(&next));
         }
         *self.secret.write().expect("auth secret lock poisoned") = next;
+    }
+
+    pub fn revoke_sessions(&self) {
+        self.rotate_secret();
     }
 
     fn sign(&self, payload: &str) -> String {
@@ -198,11 +229,37 @@ impl AuthManager {
     }
 
     pub fn record_failure(&self, ip: &str) {
+        let now = Instant::now();
         let mut fails = self.fails.lock().expect("fails lock poisoned");
+        if fails.len() > FAIL_PRUNE_THRESHOLD {
+            fails.retain(|_, f| match f.until {
+                Some(u) => now < u,
+                None => now.duration_since(f.last_seen) < LOCKOUT_DURATION,
+            });
+        }
+        if !fails.contains_key(ip) && fails.len() >= MAX_FAIL_ENTRIES {
+            fails.retain(|_, f| match f.until {
+                Some(u) => now < u,
+                None => now.duration_since(f.last_seen) < LOCKOUT_DURATION,
+            });
+            if fails.len() >= MAX_FAIL_ENTRIES
+                && let Some(oldest_key) = fails
+                    .iter()
+                    .min_by_key(|(_, f)| f.last_seen)
+                    .map(|(k, _)| k.clone())
+            {
+                fails.remove(&oldest_key);
+            }
+        }
         let entry = fails.entry(ip.to_string()).or_default();
+        if entry.until.is_some_and(|u| now >= u) {
+            entry.until = None;
+            entry.count = 0;
+        }
+        entry.last_seen = now;
         entry.count = entry.count.saturating_add(1);
         if entry.count >= MAX_FAILURES {
-            entry.until = Some(Instant::now() + LOCKOUT_DURATION);
+            entry.until = Some(now + LOCKOUT_DURATION);
             entry.count = 0;
         }
     }
@@ -376,5 +433,76 @@ mod tests {
         assert!(!auth.is_locked_out("10.0.0.6"));
         auth.clear_failures("10.0.0.5");
         assert!(!auth.is_locked_out("10.0.0.5"));
+    }
+
+    #[tokio::test]
+    async fn async_pbkdf2_wrappers_set_and_verify_password() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+        let auth = Arc::new(AuthManager::new(Some(db)));
+        auth.set_password_async("async-secret-42".to_string())
+            .await
+            .unwrap();
+        assert!(
+            auth.verify_async("async-secret-42".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(!auth.verify_async("wrong".to_string()).await.unwrap());
+    }
+
+    #[test]
+    fn revoke_sessions_rotates_secret_and_invalidates_cookie() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+        let auth = AuthManager::new(Some(db));
+        auth.set_password("hunter2").unwrap();
+
+        let cookie_val = auth
+            .issue_cookie_header()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(&cookie_val).unwrap());
+        assert!(auth.is_authenticated(&headers));
+
+        auth.revoke_sessions();
+        assert!(!auth.is_authenticated(&headers));
+    }
+
+    #[test]
+    fn failure_map_prunes_expired_and_caps_entries() {
+        let auth = AuthManager::new(None);
+        {
+            let mut fails = auth.fails.lock().unwrap();
+            let expired = Instant::now() - Duration::from_secs(120);
+            for i in 0..300 {
+                fails.insert(
+                    format!("10.0.0.{i}"),
+                    FailState {
+                        count: 1,
+                        until: Some(expired),
+                        last_seen: expired,
+                    },
+                );
+            }
+        }
+        auth.record_failure("10.1.0.1");
+        assert!(
+            auth.fails.lock().unwrap().len() <= 2,
+            "expired entries above threshold must be pruned"
+        );
+
+        for i in 0..(MAX_FAIL_ENTRIES + 50) {
+            auth.record_failure(&format!("192.168.{}.{}", i / 256, i % 256));
+        }
+        assert!(
+            auth.fails.lock().unwrap().len() <= MAX_FAIL_ENTRIES,
+            "failure map must never exceed MAX_FAIL_ENTRIES"
+        );
     }
 }

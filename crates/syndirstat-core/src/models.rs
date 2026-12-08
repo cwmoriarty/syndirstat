@@ -10,6 +10,14 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedFolder {
     pub name: String,
@@ -477,14 +485,419 @@ impl Default for ExactDedupeParams {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DedupeGroupKind {
-    File,
-    Folder,
+pub enum DedupeMode {
+    #[default]
+    Exact,
+    Image,
+    Video,
+    Archive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveMode {
+    WholeOnly,
+    #[default]
+    HeaderCrcXray,
+    DeepStream,
+}
+
+fn default_nested_depth() -> u8 {
+    1
+}
+
+fn default_max_archive_ram_mb() -> u64 {
+    64
+}
+
+fn deserialize_clamped_nested_depth<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u8::deserialize(deserializer)?.min(3))
+}
+
+fn deserialize_clamped_max_archive_ram_mb<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u64::deserialize(deserializer)?.clamp(1, 512))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchiveDedupeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default = "default_dedupe_min_size")]
+    pub min_size: u64,
+    #[serde(default)]
+    pub archive_mode: ArchiveMode,
+    #[serde(
+        default = "default_nested_depth",
+        deserialize_with = "deserialize_clamped_nested_depth"
+    )]
+    pub nested_depth: u8,
+    #[serde(
+        default = "default_max_archive_ram_mb",
+        deserialize_with = "deserialize_clamped_max_archive_ram_mb"
+    )]
+    pub max_archive_ram_mb: u64,
+    #[serde(default = "default_true")]
+    pub ignore_eadir: bool,
+    #[serde(default)]
+    pub include_recycle: bool,
+}
+
+impl Default for ArchiveDedupeParams {
+    fn default() -> Self {
+        Self {
+            scope_path: None,
+            min_size: default_dedupe_min_size(),
+            archive_mode: ArchiveMode::HeaderCrcXray,
+            nested_depth: default_nested_depth(),
+            max_archive_ram_mb: default_max_archive_ram_mb(),
+            ignore_eadir: true,
+            include_recycle: false,
+        }
+    }
+}
+
+impl ArchiveDedupeParams {
+    pub fn effective_nested_depth(&self) -> u8 {
+        self.nested_depth.min(3)
+    }
+
+    pub fn effective_max_archive_ram_mb(&self) -> u64 {
+        self.max_archive_ram_mb.clamp(1, 512)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveEntryRow {
+    pub archive_path: String,
+    pub archive_size: u64,
+    pub archive_mtime_sec: i64,
+    pub archive_mtime_nsec: u32,
+    pub entry_path: String,
+    pub uncompressed_size: u64,
+    pub crc32: u32,
+    pub block_offset: u64,
+    pub depth: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageHashType {
+    #[default]
+    #[serde(alias = "pHash", alias = "phash")]
+    PHash,
+    #[serde(alias = "dHash", alias = "dhash")]
+    DHash,
+    #[serde(alias = "wHash", alias = "whash")]
+    WHash,
+    #[serde(alias = "Haar")]
+    Haar,
+    #[serde(alias = "CNN")]
+    Cnn,
+}
+
+impl ImageHashType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PHash => "p_hash",
+            Self::DHash => "d_hash",
+            Self::WHash => "w_hash",
+            Self::Haar => "haar",
+            Self::Cnn => "cnn",
+        }
+    }
+}
+
+fn default_image_hash_bits() -> u16 {
+    256
+}
+
+fn default_image_similarity_pct() -> f32 {
+    95.0
+}
+
+fn normalize_image_hash_bits(bits: u16) -> u16 {
+    match bits {
+        0 => 256,
+        1..=160 => 64,
+        _ => 256,
+    }
+}
+
+fn clamp_image_similarity_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        95.0
+    } else {
+        pct.clamp(85.0, 100.0)
+    }
+}
+
+fn deserialize_normalized_hash_bits<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_image_hash_bits(u16::deserialize(deserializer)?))
+}
+
+fn deserialize_clamped_similarity_pct<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_image_similarity_pct(f32::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageDedupeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default)]
+    pub min_size: u64,
+    #[serde(default)]
+    pub hash_type: ImageHashType,
+    #[serde(
+        default = "default_image_hash_bits",
+        deserialize_with = "deserialize_normalized_hash_bits"
+    )]
+    pub hash_bits: u16,
+    #[serde(
+        default = "default_image_similarity_pct",
+        deserialize_with = "deserialize_clamped_similarity_pct"
+    )]
+    pub similarity_pct: f32,
+    #[serde(default = "default_true")]
+    pub flag_corrupt_jpeg: bool,
+    #[serde(default = "default_true")]
+    pub ignore_eadir: bool,
+    #[serde(default)]
+    pub include_recycle: bool,
+}
+
+impl Default for ImageDedupeParams {
+    fn default() -> Self {
+        Self {
+            scope_path: None,
+            min_size: 0,
+            hash_type: ImageHashType::PHash,
+            hash_bits: default_image_hash_bits(),
+            similarity_pct: default_image_similarity_pct(),
+            flag_corrupt_jpeg: true,
+            ignore_eadir: true,
+            include_recycle: false,
+        }
+    }
+}
+
+impl ImageDedupeParams {
+    pub fn effective_hash_bits(&self) -> u16 {
+        normalize_image_hash_bits(self.hash_bits)
+    }
+
+    pub fn effective_similarity_pct(&self) -> f32 {
+        clamp_image_similarity_pct(self.similarity_pct)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwAccelMode {
+    #[default]
+    Auto,
+    Vaapi,
+    Qsv,
+    None,
+}
+
+impl HwAccelMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vaapi => "vaapi",
+            Self::Qsv => "qsv",
+            Self::None => "none",
+        }
+    }
+}
+
+fn default_video_duration_tolerance_pct() -> f32 {
+    5.0
+}
+
+fn default_video_min_clip_ratio_pct() -> f32 {
+    10.0
+}
+
+fn default_video_audio_sim_pct() -> f32 {
+    80.0
+}
+
+fn clamp_duration_tolerance_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        default_video_duration_tolerance_pct()
+    } else {
+        pct.clamp(0.0, 50.0)
+    }
+}
+
+fn clamp_min_clip_ratio_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        default_video_min_clip_ratio_pct()
+    } else {
+        pct.clamp(1.0, 100.0)
+    }
+}
+
+fn clamp_audio_sim_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        default_video_audio_sim_pct()
+    } else {
+        pct.clamp(50.0, 100.0)
+    }
+}
+
+fn deserialize_clamped_duration_tolerance<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_duration_tolerance_pct(f32::deserialize(
+        deserializer,
+    )?))
+}
+
+fn deserialize_clamped_min_clip_ratio<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_min_clip_ratio_pct(f32::deserialize(deserializer)?))
+}
+
+fn deserialize_clamped_audio_sim<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_audio_sim_pct(f32::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoDedupeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default)]
+    pub min_size: u64,
+    #[serde(
+        default = "default_video_duration_tolerance_pct",
+        deserialize_with = "deserialize_clamped_duration_tolerance"
+    )]
+    pub duration_tolerance_pct: f32,
+    #[serde(default = "default_true")]
+    pub cut_ends: bool,
+    #[serde(default)]
+    pub enable_partial_clips: bool,
+    #[serde(
+        default = "default_video_min_clip_ratio_pct",
+        deserialize_with = "deserialize_clamped_min_clip_ratio"
+    )]
+    pub min_clip_ratio_pct: f32,
+    #[serde(
+        default = "default_video_audio_sim_pct",
+        deserialize_with = "deserialize_clamped_audio_sim"
+    )]
+    pub audio_sim_pct: f32,
+    #[serde(default)]
+    pub hwaccel: HwAccelMode,
+    #[serde(default = "default_true")]
+    pub ignore_eadir: bool,
+    #[serde(default)]
+    pub include_recycle: bool,
+}
+
+impl Default for VideoDedupeParams {
+    fn default() -> Self {
+        Self {
+            scope_path: None,
+            min_size: 0,
+            duration_tolerance_pct: default_video_duration_tolerance_pct(),
+            cut_ends: true,
+            enable_partial_clips: false,
+            min_clip_ratio_pct: default_video_min_clip_ratio_pct(),
+            audio_sim_pct: default_video_audio_sim_pct(),
+            hwaccel: HwAccelMode::Auto,
+            ignore_eadir: true,
+            include_recycle: false,
+        }
+    }
+}
+
+impl VideoDedupeParams {
+    pub fn effective_duration_tolerance_pct(&self) -> f32 {
+        clamp_duration_tolerance_pct(self.duration_tolerance_pct)
+    }
+
+    pub fn effective_min_clip_ratio_pct(&self) -> f32 {
+        clamp_min_clip_ratio_pct(self.min_clip_ratio_pct)
+    }
+
+    pub fn effective_audio_sim_pct(&self) -> f32 {
+        clamp_audio_sim_pct(self.audio_sim_pct)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaCapabilities {
+    pub ffmpeg_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub hwaccels: Vec<String>,
+    pub vaapi: bool,
+    pub qsv: bool,
+    pub onnx_model_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSignatureRow {
+    pub path: String,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub kind: String,
+    pub hash_type: String,
+    pub hash_bits: u16,
+    pub signature_blob: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub codec: Option<String>,
+    pub bitrate: Option<u32>,
+    pub exif_fields: u16,
+    pub exif_timestamp: Option<i64>,
+    pub corrupt: bool,
+    pub corrupt_reason: Option<String>,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupeGroupKind {
+    #[default]
+    File,
+    Folder,
+    ArchiveEntry,
+    Image,
+    Video,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateItem {
     pub path: String,
     pub name: String,
@@ -497,9 +910,71 @@ pub struct DuplicateItem {
     pub in_recycle: bool,
     pub is_keeper: bool,
     pub locked_keeper: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtual_archive_entry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lossless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exif_timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub exif_fields: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corrupt: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "corrupt_reason"
+    )]
+    pub defect_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_offset_secs: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl DuplicateItem {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        path: String,
+        name: String,
+        size: u64,
+        allocated: u64,
+        mtime: i64,
+        dev: u64,
+        ino: u64,
+        in_recycle: bool,
+    ) -> Self {
+        Self {
+            path,
+            name,
+            size,
+            allocated,
+            mtime,
+            dev,
+            ino,
+            in_recycle,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateGroup {
     pub id: String,
     pub kind: DedupeGroupKind,
@@ -509,6 +984,12 @@ pub struct DuplicateGroup {
     pub physical_reclaimable_bytes: u64,
     pub already_reflinked: bool,
     pub items: Vec<DuplicateItem>,
+    #[serde(default)]
+    pub mode: DedupeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_offset_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,6 +1012,8 @@ pub struct DuplicateReport {
     pub scope_path: Option<String>,
     pub min_size_bytes: u64,
     pub hash_algo: HashAlgo,
+    #[serde(default)]
+    pub mode: DedupeMode,
     pub groups_count: usize,
     pub folder_groups_count: usize,
     pub file_groups_count: usize,
@@ -542,6 +1025,8 @@ pub struct DuplicateReport {
     pub duration_secs: f64,
     #[serde(default)]
     pub groups: Vec<DuplicateGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01T00:00:00Z) to an RFC3339 UTC string.
@@ -708,5 +1193,155 @@ mod tests {
         assert_eq!(parsed.stale_access_days, 365);
         assert!(parsed.exclude_patterns.is_empty());
         assert_eq!(parsed.alerts.volume_percent_threshold, 90);
+    }
+
+    #[test]
+    fn archive_dedupe_params_defaults_and_nested_depth_clamp() {
+        let defaults = ArchiveDedupeParams::default();
+        assert_eq!(defaults.min_size, 65_536);
+        assert_eq!(defaults.archive_mode, ArchiveMode::HeaderCrcXray);
+        assert_eq!(defaults.nested_depth, 1);
+        assert_eq!(defaults.max_archive_ram_mb, 64);
+        assert!(defaults.ignore_eadir);
+        assert!(!defaults.include_recycle);
+
+        let raw =
+            br#"{"nested_depth": 9, "archive_mode": "deep_stream", "max_archive_ram_mb": 4096}"#;
+        let parsed: ArchiveDedupeParams = serde_json::from_slice(raw).unwrap();
+        assert_eq!(parsed.nested_depth, 3);
+        assert_eq!(parsed.effective_nested_depth(), 3);
+        assert_eq!(parsed.max_archive_ram_mb, 512);
+        assert_eq!(parsed.effective_max_archive_ram_mb(), 512);
+        assert_eq!(parsed.archive_mode, ArchiveMode::DeepStream);
+        assert_eq!(parsed.min_size, 65_536);
+
+        let zero_ram: ArchiveDedupeParams =
+            serde_json::from_slice(br#"{"max_archive_ram_mb": 0}"#).unwrap();
+        assert_eq!(zero_ram.max_archive_ram_mb, 1);
+        assert_eq!(zero_ram.effective_max_archive_ram_mb(), 1);
+    }
+
+    #[test]
+    fn v200_duplicate_report_json_remains_backward_compatible() {
+        let v2_json = br#"{
+            "snapshot_id": "snap-1",
+            "root_path": "/volume1/media",
+            "min_size_bytes": 65536,
+            "hash_algo": "blake3",
+            "groups_count": 1,
+            "folder_groups_count": 0,
+            "file_groups_count": 1,
+            "duplicate_files_count": 1,
+            "reclaimable_bytes": 1024,
+            "physical_reclaimable_bytes": 1024,
+            "files_examined": 2,
+            "files_hashed": 2,
+            "duration_secs": 0.1,
+            "groups": [{
+                "id": "file:1024:abc",
+                "kind": "file",
+                "hash": "abc",
+                "size": 1024,
+                "reclaimable_bytes": 1024,
+                "physical_reclaimable_bytes": 1024,
+                "already_reflinked": false,
+                "items": [{
+                    "path": "/volume1/media/a.bin",
+                    "name": "a.bin",
+                    "size": 1024,
+                    "allocated": 4096,
+                    "mtime": 1700000000,
+                    "dev": 1,
+                    "ino": 10,
+                    "shared_extents": false,
+                    "in_recycle": false,
+                    "is_keeper": true,
+                    "locked_keeper": false
+                }]
+            }]
+        }"#;
+        let parsed: DuplicateReport = serde_json::from_slice(v2_json).unwrap();
+        assert_eq!(parsed.mode, DedupeMode::Exact);
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.groups[0].mode, DedupeMode::Exact);
+        assert!(!parsed.groups[0].items[0].virtual_archive_entry);
+        assert_eq!(parsed.groups[0].items[0].archive_container, None);
+
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("virtual_archive_entry"));
+        assert!(!reserialized.contains("similarity_pct"));
+        assert!(!reserialized.contains("warnings"));
+    }
+
+    #[test]
+    fn image_dedupe_params_defaults_aliases_and_clamping() {
+        let defaults = ImageDedupeParams::default();
+        assert_eq!(defaults.hash_type, ImageHashType::PHash);
+        assert_eq!(defaults.hash_bits, 256);
+        assert!((defaults.similarity_pct - 95.0).abs() < f32::EPSILON);
+        assert!(defaults.flag_corrupt_jpeg);
+        assert!(defaults.ignore_eadir);
+        assert!(!defaults.include_recycle);
+
+        let parsed: ImageDedupeParams =
+            serde_json::from_str(r#"{"hash_type":"pHash","hash_bits":32,"similarity_pct":120.0}"#)
+                .unwrap();
+        assert_eq!(parsed.hash_type, ImageHashType::PHash);
+        assert_eq!(parsed.hash_bits, 64);
+        assert!((parsed.similarity_pct - 100.0).abs() < f32::EPSILON);
+
+        for (raw, expected) in [
+            ("\"pHash\"", ImageHashType::PHash),
+            ("\"dHash\"", ImageHashType::DHash),
+            ("\"wHash\"", ImageHashType::WHash),
+            ("\"Haar\"", ImageHashType::Haar),
+            ("\"CNN\"", ImageHashType::Cnn),
+            ("\"p_hash\"", ImageHashType::PHash),
+            ("\"d_hash\"", ImageHashType::DHash),
+            ("\"w_hash\"", ImageHashType::WHash),
+            ("\"haar\"", ImageHashType::Haar),
+            ("\"cnn\"", ImageHashType::Cnn),
+        ] {
+            let ht: ImageHashType = serde_json::from_str(raw).unwrap();
+            assert_eq!(ht, expected);
+        }
+
+        let clamped_low: ImageDedupeParams =
+            serde_json::from_str(r#"{"hash_type":"CNN","hash_bits":512,"similarity_pct":50.0}"#)
+                .unwrap();
+        assert_eq!(clamped_low.hash_type, ImageHashType::Cnn);
+        assert_eq!(clamped_low.hash_bits, 256);
+        assert!((clamped_low.similarity_pct - 85.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn video_dedupe_params_defaults_and_clamping() {
+        let defaults = VideoDedupeParams::default();
+        assert!((defaults.duration_tolerance_pct - 5.0).abs() < f32::EPSILON);
+        assert!(defaults.cut_ends);
+        assert!(!defaults.enable_partial_clips);
+        assert!((defaults.min_clip_ratio_pct - 10.0).abs() < f32::EPSILON);
+        assert!((defaults.audio_sim_pct - 80.0).abs() < f32::EPSILON);
+        assert_eq!(defaults.hwaccel, HwAccelMode::Auto);
+        assert!(defaults.ignore_eadir);
+        assert!(!defaults.include_recycle);
+
+        let high: VideoDedupeParams = serde_json::from_str(
+            r#"{"duration_tolerance_pct":99.0,"min_clip_ratio_pct":150.0,"audio_sim_pct":120.0,"hwaccel":"vaapi"}"#,
+        )
+        .unwrap();
+        assert!((high.duration_tolerance_pct - 50.0).abs() < f32::EPSILON);
+        assert!((high.min_clip_ratio_pct - 100.0).abs() < f32::EPSILON);
+        assert!((high.audio_sim_pct - 100.0).abs() < f32::EPSILON);
+        assert_eq!(high.hwaccel, HwAccelMode::Vaapi);
+
+        let low: VideoDedupeParams = serde_json::from_str(
+            r#"{"duration_tolerance_pct":-5.0,"min_clip_ratio_pct":0.0,"audio_sim_pct":10.0,"hwaccel":"none"}"#,
+        )
+        .unwrap();
+        assert!((low.duration_tolerance_pct - 0.0).abs() < f32::EPSILON);
+        assert!((low.min_clip_ratio_pct - 1.0).abs() < f32::EPSILON);
+        assert!((low.audio_sim_pct - 50.0).abs() < f32::EPSILON);
+        assert_eq!(low.hwaccel, HwAccelMode::None);
     }
 }

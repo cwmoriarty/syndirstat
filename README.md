@@ -1,6 +1,6 @@
 # SynDirStat
 
-Self-hosted Rust + Web UI disk space visualizer and Btrfs-aware duplicate finder for **Synology DSM 7.2 / 7.3+**.
+Self-hosted Rust + Web UI disk space visualizer and Btrfs-aware duplicate finder for **Synology DSM 7.0+**.
 
 SynDirStat runs directly on the NAS with a `< 150 MB` memory footprint, mapping volumes into interactive squarified cushion treemaps, attributing hidden DSM bloat, and finding exact file and whole-folder duplicates without thrashing spinning RAID arrays.
 
@@ -15,10 +15,13 @@ SynDirStat runs directly on the NAS with a `< 150 MB` memory footprint, mapping 
 - **DSM Bloat Radar**:
   - Tracks logical and physical allocated bytes across `@synologydrive`, `#recycle`, `@eaDir`, `@docker`, `#snapshot`, and stale files (`> 365 days`).
   - Isolates `#snapshot` / `@sharesnap` trees from active user totals so Btrfs snapshots do not inflate volume counts.
-- **Rotational-Safe Exact & Whole-Folder Deduplication**:
-  - Inspects Linux `/sys/dev/block` slave queues: enforces **1 sequential LBA-sorted (`FS_IOC_FIEMAP`) reader thread per rotational HDD pool** and parallel `rayon` readers on SSD/NVMe pools, paced by a DSM Load Governor (`nice` / `ioprio` + `iowait` throttling).
-  - Progressive pipeline: size bucketing -> `(dev, ino)` hardlink collapse & `FIEMAP` shared-extent check -> `4 KB` head + tail `xxHash3` -> streaming `BLAKE3` / `xxHash3` / `SHA-256` with SQLite WAL and optional `user.syndirstat.blake3` `xattr` caching.
-  - Sidecar-safe two-pass **Whole-Folder Rollup** collapses identical directory trees into a single group card while ignoring `@eaDir` thumbnails.
+- **Multi-Tier Deduplication (`Exact`, `Image`, `Video`, `Archive`)**:
+  - **Exact & Whole-Folder Rollup**: Inspects Linux `/sys/dev/block` slave queues, enforces **1 sequential LBA-sorted (`FS_IOC_FIEMAP`) reader thread per rotational HDD pool** and parallel `rayon` readers on SSD/NVMe pools, paced by a DSM Load Governor (`nice` / `ioprio` + `iowait` throttling). Progressive pipeline uses size bucketing, hardlink/`FIEMAP` shared-extent collapse, `4 KB` head+tail `xxHash3`, and streaming `BLAKE3` / `xxHash3` / `SHA-256` with SQLite WAL + `user.syndirstat.blake3` `xattr` caching.
+  - **Perceptual Image Deduplication & Diff Loupe**: Multi-hash visual matching (`pHash`, `dHash`, `wHash`, Haar wavelet, and CNN spatial color/HOG descriptors) with EXIF/orientation awareness, defect checks, and a Web UI Image Diff Loupe for side-by-side pixel comparison.
+  - **Perceptual Video Deduplication & Dual Video Reviewer**: Keyframe 3D-DCT and audio chroma sub-clip matching powered by a bundled static LGPLv2.1 `ffmpeg` binary for out-of-the-box software decode (with optional `/dev/dri` VA-API/QSV hardware acceleration when a hardware-capable system/DSM or Docker `ffmpeg` is present), paired with a synchronized Dual Video Reviewer in the Web UI.
+  - **Archive X-Ray**: Inspects `.zip`, `.7z`, and `.rar` central headers read-only in fast Header CRC X-Ray mode, plus `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, and nested archives in Deep Stream mode to flag redundant archives and archive-vs-unpacked file matches.
+- **Interactive SSH TUI (`syndirstat-tui`)**:
+  - Run `syndirstat-tui tui` over SSH for a keyboard-driven Ratatui treemap, directory browser, bloat view, and multi-tier duplicate manager (`syndirstat-tui scan` and `syndirstat-tui dedupe` remain available for scripted dry runs).
 - **Btrfs-Aware Remediation & Keep-Rule Engine**:
   - Computes both **Apparent Logical Space** and **Immediate Physical Disk Freed** (`FIEMAP_EXTENT_SHARED`).
   - Four actions (`dry_run = true` by default): **Move to `#recycle`** (quarantine default), **Reflink Btrfs extents** (`FIDEDUPERange` CoW merge keeping both files), **Replace with hardlink**, and **Permanent delete** (double opt-in).
@@ -41,7 +44,7 @@ Open `http://<nas-ip>:8742`.
 ### Option 2: Community Package Source (`cpan.zip`)
 1. Open **Package Center** -> **Settings** -> **Package Sources** -> **Add**.
 2. Enter **Name**: `cpan.zip` and **Location**: `https://cpan.zip`.
-3. Switch to the **Community** tab and install **SynDirStat** (or manually upload `syn-dirstat-all-2.0.0.spk` from [https://cpan.zip](https://cpan.zip)).
+3. Switch to the **Community** tab and install **SynDirStat** (or manually upload `syn-dirstat-all-3.0.0.spk` from [https://cpan.zip](https://cpan.zip)).
 
 ---
 
@@ -49,7 +52,7 @@ Open `http://<nas-ip>:8742`.
 
 - `crates/syndirstat-core`: Platform `FIEMAP`/`FIDEDUPERange` layer, `ArenaNode` scanner, Bloat Radar, SQLite WAL store, LBA I/O scheduler, progressive deduplicator, and remediation engine.
 - `crates/syndirstatd`: Axum HTTP + SSE daemon with embedded `web/dist`, PBKDF2/cookie auth, scheduler, webhook alerts, and `notify` watcher.
-- `crates/syndirstat-tui`: Dry-run CLI (`syndirstat-tui scan` / `syndirstat-tui dedupe`).
+- `crates/syndirstat-tui`: Interactive Ratatui SSH TUI (`syndirstat-tui tui`) and CLI (`syndirstat-tui scan` / `syndirstat-tui dedupe`).
 - `web/`: React 18 + TypeScript + Vite + D3 UI.
 - `packaging/`: `Dockerfile`, `docker-compose.yml`, and DSM 7 SPK templates/scripts.
 

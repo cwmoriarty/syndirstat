@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: packaging/Dockerfile
-    image: ghcr.io/cwmoriarty/syndirstat:2.0.0
+    image: ghcr.io/cwmoriarty/syndirstat:3.0.0
     container_name: syndirstat
     restart: unless-stopped
     ports:

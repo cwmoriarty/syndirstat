@@ -41,6 +41,8 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
   const [dryRunOutcome, setDryRunOutcome] = useState<RemediationOutcome | null>(null);
 
   const dryRunDialogRef = useRef<HTMLDialogElement | null>(null);
+  const dryRunCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dryRunBackdropDownRef = useRef(false);
 
   const totalTargets = useMemo(
     () => operations.reduce((sum, op) => sum + op.target_paths.length, 0),
@@ -115,6 +117,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
       });
       setDryRunOutcome(outcome);
       dryRunDialogRef.current?.showModal();
+      dryRunCloseBtnRef.current?.focus();
     } catch (err: unknown) {
       setExecError(err instanceof Error ? err.message : 'Dry run failed');
     } finally {
@@ -286,13 +289,22 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         ref={dryRunDialogRef}
         aria-labelledby="dry-run-dialog-title"
         className="dsm-dialog"
+        onMouseDown={(e) => {
+          dryRunBackdropDownRef.current = e.target === dryRunDialogRef.current;
+        }}
+        onClick={(e) => {
+          if (dryRunBackdropDownRef.current && e.target === dryRunDialogRef.current) {
+            dryRunDialogRef.current?.close();
+          }
+          dryRunBackdropDownRef.current = false;
+        }}
       >
         <div className="dsm-dialog-head">
           <h1 id="dry-run-dialog-title" className="dsm-dialog-title">
             Dry run preview
           </h1>
           <form method="dialog">
-            <button type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
+            <button ref={dryRunCloseBtnRef} type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
               Close
             </button>
           </form>

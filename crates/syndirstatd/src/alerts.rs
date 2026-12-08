@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -9,8 +10,38 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-const MAX_RESPONSE_PREVIEW: usize = 256;
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn allow_local_webhooks_from_env() -> bool {
+    std::env::var("SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+pub(crate) fn is_blocked_webhook_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || v4.octets()[0] == 0
+}
 
 fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
@@ -74,11 +105,13 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
         return Err("webhook URL must start with http:// or https://".to_string());
     };
 
-    let (authority, path_and_query) = match rest.find(['/', '?']) {
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
         Some(idx) => {
             let (auth, tail) = rest.split_at(idx);
             let pq = if tail.starts_with('?') {
                 format!("/{tail}")
+            } else if tail.starts_with('#') {
+                "/".to_string()
             } else {
                 tail.to_string()
             };
@@ -116,6 +149,9 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         if h.is_empty() {
             return Err("webhook URL must include a hostname".to_string());
+        }
+        if h.contains(':') {
+            return Err("invalid IPv6 host in webhook URL (must be bracketed)".to_string());
         }
         let port = p_str
             .parse::<u16>()
@@ -184,10 +220,11 @@ pub fn evaluate(
     (reasons, vol_pct, growth_bytes)
 }
 
-pub async fn evaluate_and_send(
+pub async fn evaluate_and_send_with_local_policy(
     cfg: &AlertConfig,
     snap: &ScanSnapshot,
     prev: Option<&SnapshotSummary>,
+    allow_local_webhooks: bool,
 ) -> Result<bool, String> {
     let (reasons, vol_pct, growth_bytes) = evaluate(cfg, snap, prev);
     if reasons.is_empty() {
@@ -211,11 +248,14 @@ pub async fn evaluate_and_send(
         text: msg.clone(),
         content: msg,
     };
-    post_json(&cfg.webhook_url, &payload).await?;
+    post_json_with_local_policy(&cfg.webhook_url, &payload, allow_local_webhooks).await?;
     Ok(true)
 }
 
-pub async fn send_test(raw_url: &str) -> Result<(), String> {
+pub async fn send_test_with_local_policy(
+    raw_url: &str,
+    allow_local_webhooks: bool,
+) -> Result<(), String> {
     let clean = validate_webhook_url(raw_url)?;
     if clean.is_empty() {
         return Err("webhook URL is required".to_string());
@@ -233,7 +273,7 @@ pub async fn send_test(raw_url: &str) -> Result<(), String> {
         text: msg.clone(),
         content: msg,
     };
-    post_json(&clean, &payload).await
+    post_json_with_local_policy(&clean, &payload, allow_local_webhooks).await
 }
 
 fn tls_client_config() -> Result<Arc<ClientConfig>, String> {
@@ -259,7 +299,11 @@ fn tls_client_config() -> Result<Arc<ClientConfig>, String> {
         .clone()
 }
 
-pub async fn post_json(target_url: &str, payload: &AlertPayload) -> Result<(), String> {
+pub async fn post_json_with_local_policy(
+    target_url: &str,
+    payload: &AlertPayload,
+    allow_local_webhooks: bool,
+) -> Result<(), String> {
     let parsed = parse_http_url(target_url.trim())?;
     let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
     let req_head = format!(
@@ -271,8 +315,24 @@ pub async fn post_json(target_url: &str, payload: &AlertPayload) -> Result<(), S
     );
 
     tokio::time::timeout(WEBHOOK_TIMEOUT, async {
-        let addr = format!("{}:{}", parsed.host, parsed.port);
-        let tcp = TcpStream::connect(&addr)
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+            .await
+            .map_err(|e| format!("webhook DNS resolution failed: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err("webhook hostname resolved to no addresses".to_string());
+        }
+        if !allow_local_webhooks {
+            for addr in &addrs {
+                if is_blocked_webhook_ip(addr.ip()) {
+                    return Err(format!(
+                        "webhook target IP {} is blocked (set SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)",
+                        addr.ip()
+                    ));
+                }
+            }
+        }
+        let tcp = TcpStream::connect(addrs.as_slice())
             .await
             .map_err(|e| format!("webhook connect failed: {e}"))?;
 
@@ -323,20 +383,11 @@ pub async fn post_json(target_url: &str, payload: &AlertPayload) -> Result<(), S
 
 async fn read_http_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| format!("webhook read failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() >= 16 * 1024 {
-            break;
-        }
-    }
+    let mut limited = stream.take(MAX_RESPONSE_BYTES);
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("webhook read failed: {e}"))?;
     Ok(buf)
 }
 
@@ -359,17 +410,7 @@ fn parse_http_status(raw: &[u8]) -> Result<(), String> {
         return Ok(());
     }
 
-    let body_preview = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .map(|(_, b)| b.trim())
-        .unwrap_or("");
-    let preview: String = body_preview.chars().take(MAX_RESPONSE_PREVIEW).collect();
-    if preview.is_empty() {
-        Err(format!("webhook returned HTTP {status}"))
-    } else {
-        Err(format!("webhook returned HTTP {status}: {preview}"))
-    }
+    Err(format!("webhook returned HTTP {status}"))
 }
 
 fn format_bytes(b: i64) -> String {
@@ -463,5 +504,150 @@ mod tests {
         snap.volume_info = None;
         let (reasons2, _, _) = evaluate(&cfg, &snap, None);
         assert!(reasons2.is_empty());
+    }
+
+    #[test]
+    fn parses_ipv6_literals_and_strips_fragments() {
+        let p1 = parse_http_url("http://[::1]:8080/hook?a=1#frag").unwrap();
+        assert_eq!(p1.host, "::1");
+        assert_eq!(p1.port, 8080);
+        assert_eq!(p1.host_header, "[::1]:8080");
+        assert_eq!(p1.path_and_query, "/hook?a=1");
+
+        let p2 = parse_http_url("https://[::1]#only-frag").unwrap();
+        assert!(p2.is_https);
+        assert_eq!(p2.host, "::1");
+        assert_eq!(p2.port, 443);
+        assert_eq!(p2.host_header, "[::1]");
+        assert_eq!(p2.path_and_query, "/");
+
+        let p3 = parse_http_url("http://example.com?q=1#sec").unwrap();
+        assert_eq!(p3.path_and_query, "/?q=1");
+
+        assert!(parse_http_url("http://::1/hook").is_err());
+    }
+
+    #[tokio::test]
+    async fn read_http_response_is_bounded_and_ipv6_post_succeeds() {
+        let oversized = vec![b'x'; 256 * 1024];
+        let mut cursor = std::io::Cursor::new(oversized);
+        let read_back = read_http_response(&mut cursor).await.unwrap();
+        assert_eq!(read_back.len(), MAX_RESPONSE_BYTES as usize);
+
+        if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req_buf[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && req_buf.len() >= end + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Err(err) = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    && !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    )
+                {
+                    panic!("unexpected mock server write error: {err}");
+                }
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            });
+            let url = format!("http://{addr}/hook#frag");
+            let blocked = send_test_with_local_policy(&url, false).await;
+            assert!(
+                blocked.is_err(),
+                "loopback webhook must be blocked by default"
+            );
+            assert!(
+                blocked.unwrap_err().contains("blocked"),
+                "error should explain SSRF IP block"
+            );
+            send_test_with_local_policy(&url, true).await.unwrap();
+            srv.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn ssrf_ip_filter_blocks_local_link_local_multicast_and_unspecified() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        assert!(is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(
+            127, 0, 0, 1
+        ))));
+        assert!(is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(
+            127, 1, 2, 3
+        ))));
+        assert!(is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(
+            224, 0, 0, 1
+        ))));
+        assert!(is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
+        assert!(is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(
+            0, 10, 20, 30
+        ))));
+
+        assert!(is_blocked_webhook_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_blocked_webhook_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(is_blocked_webhook_ip(IpAddr::V6(
+            "fe80::1".parse().unwrap()
+        )));
+        assert!(is_blocked_webhook_ip(IpAddr::V6(
+            "ff02::1".parse().unwrap()
+        )));
+        assert!(is_blocked_webhook_ip(IpAddr::V6(
+            "::ffff:127.0.0.1".parse().unwrap()
+        )));
+        assert!(is_blocked_webhook_ip(IpAddr::V6(
+            "::ffff:169.254.169.254".parse().unwrap()
+        )));
+
+        assert!(!is_blocked_webhook_ip(IpAddr::V4(Ipv4Addr::new(
+            93, 184, 216, 34
+        ))));
+        assert!(!is_blocked_webhook_ip(IpAddr::V6(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        )));
+    }
+
+    #[test]
+    fn parse_http_status_does_not_echo_response_body() {
+        let raw = b"HTTP/1.1 500 Internal Server Error\r\n\r\nSECRET_INTERNAL_TOKEN_LEAK";
+        let err = parse_http_status(raw).unwrap_err();
+        assert_eq!(err, "webhook returned HTTP 500");
+        assert!(!err.contains("SECRET_INTERNAL_TOKEN_LEAK"));
     }
 }

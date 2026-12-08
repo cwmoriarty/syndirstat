@@ -25,15 +25,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let web_dist = manifest_dir.join("../../web/dist");
-    let frontend_dist = manifest_dir.join("../../frontend/dist");
 
     println!("cargo:rerun-if-changed={}", web_dist.display());
-    println!("cargo:rerun-if-changed={}", frontend_dist.display());
 
     let selected_dist = if web_dist.join("index.html").is_file() {
         Some(web_dist)
-    } else if frontend_dist.join("index.html").is_file() {
-        Some(frontend_dist)
     } else {
         None
     };

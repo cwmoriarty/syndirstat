@@ -229,6 +229,7 @@ export const Overview: React.FC<OverviewProps> = ({
                   type="button"
                   className="dist-bar-seg"
                   style={{ width: `${Math.max(1.2, seg.pct)}%`, backgroundColor: seg.color }}
+                  aria-label={`${seg.ext}: ${formatBytes(seg.size)} (${seg.pct.toFixed(1)}%)`}
                   title={`${seg.ext}: ${formatBytes(seg.size)} (${seg.pct.toFixed(1)}%)`}
                   onClick={() => seg.clickable && onInspectExtension(seg.ext)}
                 />

@@ -206,8 +206,12 @@ export interface ComparisonResult {
 
 export type HashAlgo = 'blake3' | 'xxh3' | 'sha256';
 export type TimePref = 'oldest' | 'newest';
-export type DedupeGroupKind = 'file' | 'folder';
+export type DedupeMode = 'exact' | 'image' | 'video' | 'archive';
+export type DedupeGroupKind = 'file' | 'folder' | 'archive_entry' | 'image' | 'video';
 export type RemediationAction = 'recycle' | 'reflink' | 'hardlink' | 'delete';
+export type ImageHashType = 'p_hash' | 'd_hash' | 'w_hash' | 'haar' | 'cnn';
+export type HwAccelMode = 'auto' | 'vaapi' | 'qsv' | 'none';
+export type ArchiveMode = 'whole_only' | 'header_crc_xray' | 'deep_stream';
 
 export interface KeepPolicy {
   preferred_roots: string[];
@@ -229,6 +233,56 @@ export interface ExactDedupeParams {
   keep_policy?: KeepPolicy;
 }
 
+export interface ImageDedupeParams {
+  scope_path?: string;
+  min_size?: number;
+  hash_type?: ImageHashType;
+  hash_bits?: number;
+  similarity_pct?: number;
+  flag_corrupt_jpeg?: boolean;
+  ignore_eadir?: boolean;
+  include_recycle?: boolean;
+}
+
+export interface VideoDedupeParams {
+  scope_path?: string;
+  min_size?: number;
+  duration_tolerance_pct?: number;
+  cut_ends?: boolean;
+  enable_partial_clips?: boolean;
+  min_clip_ratio_pct?: number;
+  audio_sim_pct?: number;
+  hwaccel?: HwAccelMode;
+  ignore_eadir?: boolean;
+  include_recycle?: boolean;
+}
+
+export interface ArchiveDedupeParams {
+  scope_path?: string;
+  min_size?: number;
+  archive_mode?: ArchiveMode;
+  nested_depth?: number;
+  max_archive_ram_mb?: number;
+  ignore_eadir?: boolean;
+  include_recycle?: boolean;
+}
+
+export interface DuplicatesRequest extends ExactDedupeParams {
+  mode?: DedupeMode;
+  image_params?: ImageDedupeParams;
+  video_params?: VideoDedupeParams;
+  archive_params?: ArchiveDedupeParams;
+}
+
+export interface MediaCapabilities {
+  ffmpeg_available: boolean;
+  ffmpeg_path?: string;
+  hwaccels: string[];
+  vaapi: boolean;
+  qsv: boolean;
+  onnx_model_available: boolean;
+}
+
 export interface DuplicateItem {
   path: string;
   name: string;
@@ -241,6 +295,22 @@ export interface DuplicateItem {
   in_recycle: boolean;
   is_keeper: boolean;
   locked_keeper: boolean;
+  virtual_archive_entry?: boolean;
+  archive_container?: string;
+  similarity_pct?: number;
+  width?: number;
+  height?: number;
+  duration_ms?: number;
+  duration_secs?: number;
+  bitrate?: number;
+  bitrate_kbps?: number;
+  codec?: string;
+  lossless?: boolean;
+  exif_timestamp?: number;
+  exif_fields?: number;
+  corrupt?: boolean;
+  defect_reason?: string;
+  clip_offset_secs?: number;
 }
 
 export interface DuplicateGroup {
@@ -252,6 +322,9 @@ export interface DuplicateGroup {
   physical_reclaimable_bytes: number;
   already_reflinked: boolean;
   items: DuplicateItem[];
+  mode?: DedupeMode;
+  similarity_pct?: number;
+  clip_offset_secs?: number;
 }
 
 export interface DedupeProgress {
@@ -270,6 +343,7 @@ export interface DuplicateReport {
   scope_path?: string;
   min_size_bytes: number;
   hash_algo: HashAlgo;
+  mode?: DedupeMode;
   groups_count: number;
   folder_groups_count: number;
   file_groups_count: number;
@@ -280,6 +354,7 @@ export interface DuplicateReport {
   files_hashed: number;
   duration_secs: number;
   groups: DuplicateGroup[];
+  warnings?: string[];
 }
 
 export interface RemediationOp {

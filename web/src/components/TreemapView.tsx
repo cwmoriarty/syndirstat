@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useMemo, useCallback, useDeferredValue } from 'react';
 import * as d3 from 'd3';
 import { ArrowUp, Check, ChevronRight, Copy, Folder, Grid2x2, Search } from 'lucide-react';
 import { FileNode, TreemapColorBy } from '../types';
@@ -253,6 +253,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   }, [currentZoomNode, canvasSize, colorBy, minRectSize, branchHue]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
+  const deferredQuery = useDeferredValue(normalizedQuery);
 
   const matchCount = useMemo(() => {
     if (!normalizedQuery) return 0;
@@ -288,13 +289,13 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     ctx.clearRect(0, 0, width, height);
 
     const isCushion = shadingMode === 'cushion';
-    const hasSearch = normalizedQuery.length > 0;
+    const hasSearch = deferredQuery.length > 0;
 
     for (const r of rects) {
       const isMatch =
         hasSearch &&
-        (r.node.name.toLowerCase().includes(normalizedQuery) ||
-          r.node.path.toLowerCase().includes(normalizedQuery));
+        (r.node.name.toLowerCase().includes(deferredQuery) ||
+          r.node.path.toLowerCase().includes(deferredQuery));
 
       ctx.globalAlpha = hasSearch && !isMatch ? 0.16 : 1;
       ctx.fillStyle = r.color;
@@ -356,7 +357,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         ctx.strokeRect(b.x0 + 0.5, b.y0 + 0.5, b.w - 1, b.h - 1);
       }
     }
-  }, [rects, branchBoxes, canvasSize, shadingMode, normalizedQuery]);
+  }, [rects, branchBoxes, canvasSize, shadingMode, deferredQuery]);
 
   // Overlay Canvas Layer: <0.2ms hover/selection drawing
   useEffect(() => {
@@ -437,8 +438,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
     if (tooltipRef.current) {
       if (hit) {
-        const tx = Math.min(window.innerWidth - 416, e.clientX + 14);
-        const ty = Math.min(window.innerHeight - 176, e.clientY + 14);
+        const tx = Math.max(8, Math.min(window.innerWidth - 416, e.clientX + 14));
+        const ty = Math.max(8, Math.min(window.innerHeight - 176, e.clientY + 14));
         tooltipRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
         tooltipRef.current.style.opacity = '1';
       } else {
@@ -506,6 +507,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
       if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'SELECT') {
         if (e.key === 'Escape') {
           setSearchQuery('');

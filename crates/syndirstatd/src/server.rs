@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -21,11 +21,14 @@ use futures_util::stream;
 use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::json;
+use syndirstat_core::archive::find_archive_duplicates;
 use syndirstat_core::db::{Database, DbError};
 use syndirstat_core::dedupe::find_exact_duplicates;
+use syndirstat_core::image_dedupe::find_image_duplicates;
 use syndirstat_core::models::{
-    AppSettings, DedupeGroupKind, DedupeProgress, DuplicateReport, ExactDedupeParams, HashAlgo,
-    ScanOptions, ScanSchedule, ScanSnapshot, SnapshotSummary, now_unix_secs, unix_to_rfc3339,
+    AppSettings, ArchiveDedupeParams, DedupeGroupKind, DedupeMode, DedupeProgress, DuplicateReport,
+    ExactDedupeParams, HashAlgo, ImageDedupeParams, ScanOptions, ScanSchedule, ScanSnapshot,
+    SnapshotSummary, VideoDedupeParams, now_unix_secs, unix_to_rfc3339,
 };
 use syndirstat_core::platform::{PlatformOps, PoolInfo, RealPlatform};
 use syndirstat_core::remediate::{
@@ -34,13 +37,15 @@ use syndirstat_core::remediate::{
 };
 use syndirstat_core::scanner::{ScanError, Scanner};
 use syndirstat_core::tree_json::{MAX_CHILDREN_PER_DIR, write_snapshot_json};
-use syndirstat_core::volumes::discover_volumes;
-use tokio::sync::{broadcast, watch};
+use syndirstat_core::video_dedupe::find_video_duplicates;
+use syndirstat_core::volumes::{discover_volumes, lexical_clean};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::alerts;
 use crate::auth::{AuthManager, MIN_PASSWORD_LEN, client_ip_from_request};
+use crate::media;
 use crate::scheduler::{Scheduler, compute_next_run};
 use crate::watcher::FsWatcher;
 
@@ -57,12 +62,31 @@ pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     pub watcher: Option<Arc<FsWatcher>>,
     pub web_dir: Option<PathBuf>,
+    pub base_scan_roots: Vec<PathBuf>,
+    pub active_scan_root: Arc<Mutex<Option<PathBuf>>>,
+    pub allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
+    pub image_decode_semaphore: Arc<Semaphore>,
+    pub allow_local_webhooks: bool,
     pub version: String,
     pub dedupe_active: AtomicBool,
     pub dedupe_cancel: Arc<AtomicBool>,
     pub dedupe_progress: Mutex<DedupeProgress>,
     pub dedupe_tx: broadcast::Sender<DedupeProgress>,
     pub latest_dedupe: Mutex<Option<DuplicateReport>>,
+}
+
+fn parse_env_scan_roots() -> Vec<PathBuf> {
+    let Some(raw) = std::env::var_os("SYNDIRSTAT_SCAN_ROOTS") else {
+        return Vec::new();
+    };
+    parse_scan_roots_os(&raw)
+}
+
+fn parse_scan_roots_os(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(raw)
+        .filter(|p| p.is_absolute())
+        .map(|p| lexical_clean(&p))
+        .collect()
 }
 
 impl AppState {
@@ -78,10 +102,34 @@ impl AppState {
         web_dir: Option<PathBuf>,
         version: impl Into<String>,
     ) -> Arc<Self> {
+        Self::with_options_and_config(
+            db,
+            scanner,
+            watcher,
+            web_dir,
+            parse_env_scan_roots(),
+            alerts::allow_local_webhooks_from_env(),
+            version,
+        )
+    }
+
+    pub fn with_options_and_config(
+        db: Arc<Database>,
+        scanner: Arc<Scanner>,
+        watcher: Option<Arc<FsWatcher>>,
+        web_dir: Option<PathBuf>,
+        base_scan_roots: Vec<PathBuf>,
+        allow_local_webhooks: bool,
+        version: impl Into<String>,
+    ) -> Arc<Self> {
         let auth = Arc::new(AuthManager::new(Some(Arc::clone(&db))));
         let db_for_sched = Arc::clone(&db);
         let scanner_for_sched = Arc::clone(&scanner);
         let watcher_for_sched = watcher.clone();
+        let active_scan_root = Arc::new(Mutex::new(None));
+        let active_root_for_sched = Arc::clone(&active_scan_root);
+        let allowed_media_roots = Arc::new(RwLock::new(media::AllowedMediaRootsCache::default()));
+        let media_roots_for_sched = Arc::clone(&allowed_media_roots);
         let scheduler = Scheduler::new(
             Arc::clone(&db),
             Arc::clone(&scanner),
@@ -89,8 +137,21 @@ impl AppState {
                 let db_c = Arc::clone(&db_for_sched);
                 let sc_c = Arc::clone(&scanner_for_sched);
                 let wt_c = watcher_for_sched.clone();
+                let ar_c = Arc::clone(&active_root_for_sched);
+                let mr_c = Arc::clone(&media_roots_for_sched);
                 Box::pin(async move {
-                    execute_scan_task(db_c, sc_c, wt_c, target_path, None, true).await
+                    execute_scan_task(
+                        db_c,
+                        sc_c,
+                        wt_c,
+                        ar_c,
+                        mr_c,
+                        target_path,
+                        None,
+                        true,
+                        allow_local_webhooks,
+                    )
+                    .await
                 })
             }),
         );
@@ -102,6 +163,11 @@ impl AppState {
             scheduler,
             watcher,
             web_dir,
+            base_scan_roots,
+            active_scan_root,
+            allowed_media_roots,
+            image_decode_semaphore: Arc::new(Semaphore::new(2)),
+            allow_local_webhooks,
             version: version.into(),
             dedupe_active: AtomicBool::new(false),
             dedupe_cancel: Arc::new(AtomicBool::new(false)),
@@ -158,6 +224,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/duplicates/events", get(handle_duplicates_events))
         .route("/api/duplicates/cancel", post(handle_duplicates_cancel))
         .route("/api/duplicates/rank", post(handle_duplicates_rank))
+        .route(
+            "/api/media/capabilities",
+            get(media::handle_media_capabilities),
+        )
+        .route("/api/media/image", get(media::handle_media_image))
+        .route("/api/media/video", get(media::handle_media_video))
         .route("/api/remediate/plan", post(handle_remediate_plan))
         .route("/api/remediate/execute", post(handle_remediate_execute))
         .route("/api/remediate/journal", get(handle_remediate_journal))
@@ -176,29 +248,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(security_headers_middleware))
 }
 
-fn lexical_clean(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !path.is_absolute() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (
         status,
         axum::Json(json!({
@@ -239,11 +289,25 @@ async fn csrf_middleware(req: Request<Body>, next: Next) -> Response {
     next.run(req).await
 }
 
+fn dev_cors_enabled() -> bool {
+    std::env::var("SYNDIRSTAT_DEV_CORS").ok().as_deref() == Some("1")
+}
+
 fn same_origin(headers: &HeaderMap) -> bool {
+    same_origin_with_dev_cors(headers, dev_cors_enabled())
+}
+
+fn same_origin_with_dev_cors(headers: &HeaderMap, allow_dev_cors: bool) -> bool {
+    if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !matches!(sec_fetch.trim(), "same-origin" | "none")
+    {
+        return false;
+    }
+
     let req_host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(host_only)
+        .map(|h| normalize_host_match(h, allow_dev_cors))
         .unwrap_or_default();
 
     if let Some(origin_hdr) = headers.get(header::ORIGIN) {
@@ -253,7 +317,8 @@ fn same_origin(headers: &HeaderMap) -> bool {
         let Some(origin_host) = extract_url_host(origin_str) else {
             return false;
         };
-        return !req_host.is_empty() && host_only(&origin_host) == req_host;
+        return !req_host.is_empty()
+            && normalize_host_match(&origin_host, allow_dev_cors) == req_host;
     }
 
     if let Some(referer_hdr) = headers.get(header::REFERER) {
@@ -263,11 +328,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
         let Some(ref_host) = extract_url_host(ref_str) else {
             return false;
         };
-        return !req_host.is_empty() && host_only(&ref_host) == req_host;
-    }
-
-    if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        return matches!(sec_fetch, "" | "same-origin" | "same-site" | "none");
+        return !req_host.is_empty() && normalize_host_match(&ref_host, allow_dev_cors) == req_host;
     }
 
     true
@@ -281,6 +342,14 @@ fn extract_url_host(raw: &str) -> Option<String> {
         return None;
     }
     Some(hostport.to_string())
+}
+
+fn normalize_host_match(hostport: &str, strip_port: bool) -> String {
+    if strip_port {
+        host_only(hostport)
+    } else {
+        hostport.trim().to_ascii_lowercase()
+    }
 }
 
 fn host_only(hostport: &str) -> String {
@@ -313,8 +382,11 @@ async fn auth_middleware(
 
 async fn gzip_middleware(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    let wants_gzip = path != "/api/scan/events"
+    let wants_gzip = *req.method() != Method::HEAD
+        && path != "/api/scan/events"
         && path != "/api/duplicates/events"
+        && !path.starts_with("/api/media/")
+        && path != "/api/media"
         && req
             .headers()
             .get(header::ACCEPT_ENCODING)
@@ -460,7 +532,12 @@ async fn handle_auth_login(State(state): State<Arc<AppState>>, req: Request<Body
         password: String::new(),
     });
 
-    if !state.auth.verify(&parsed.password) {
+    let valid = state
+        .auth
+        .verify_async(parsed.password)
+        .await
+        .unwrap_or(false);
+    if !valid {
         state.auth.record_failure(&ip);
         tokio::time::sleep(Duration::from_millis(300)).await;
         return api_error(StatusCode::UNAUTHORIZED, "Incorrect password");
@@ -473,7 +550,11 @@ async fn handle_auth_login(State(state): State<Arc<AppState>>, req: Request<Body
     resp
 }
 
-async fn handle_auth_logout() -> Response {
+async fn handle_auth_logout(State(state): State<Arc<AppState>>) -> Response {
+    let auth = Arc::clone(&state.auth);
+    if let Err(e) = tokio::task::spawn_blocking(move || auth.revoke_sessions()).await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
     let mut resp = axum::Json(json!({ "success": true })).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, AuthManager::clear_cookie_header());
@@ -506,7 +587,17 @@ async fn handle_auth_password(State(state): State<Arc<AppState>>, req: Request<B
                 "Too many attempts. Try again in a minute.",
             );
         }
-        if !state.auth.is_authenticated(&headers) || !state.auth.verify(&parsed.current_password) {
+        let authenticated = state.auth.is_authenticated(&headers);
+        let current_ok = if authenticated {
+            state
+                .auth
+                .verify_async(parsed.current_password.clone())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !current_ok {
             state.auth.record_failure(&ip);
             return api_error(StatusCode::UNAUTHORIZED, "Current password is incorrect");
         }
@@ -520,7 +611,11 @@ async fn handle_auth_password(State(state): State<Arc<AppState>>, req: Request<B
         );
     }
 
-    if let Err(err) = state.auth.set_password(&parsed.new_password) {
+    if let Err(err) = state
+        .auth
+        .set_password_async(parsed.new_password.clone())
+        .await
+    {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -550,14 +645,39 @@ async fn handle_volumes() -> Response {
     .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_scan_task(
     db: Arc<Database>,
     scanner: Arc<Scanner>,
     watcher: Option<Arc<FsWatcher>>,
+    active_scan_root: Arc<Mutex<Option<PathBuf>>>,
+    allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
     target_path: PathBuf,
     opts_override: Option<ScanOptions>,
     scheduled: bool,
+    allow_local_webhooks: bool,
 ) -> Result<(), String> {
+    struct ActiveRootGuard {
+        active_scan_root: Arc<Mutex<Option<PathBuf>>>,
+        allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
+    }
+    impl Drop for ActiveRootGuard {
+        fn drop(&mut self) {
+            *self
+                .active_scan_root
+                .lock()
+                .expect("active_scan_root mutex poisoned") = None;
+            media::invalidate_allowed_media_roots_cache(&self.allowed_media_roots);
+        }
+    }
+    *active_scan_root
+        .lock()
+        .expect("active_scan_root mutex poisoned") = Some(target_path.clone());
+    media::invalidate_allowed_media_roots_cache(&allowed_media_roots);
+    let _active_root_guard = ActiveRootGuard {
+        active_scan_root,
+        allowed_media_roots: Arc::clone(&allowed_media_roots),
+    };
     let settings = {
         let db_c = Arc::clone(&db);
         tokio::task::spawn_blocking(move || db_c.get_settings())
@@ -620,7 +740,13 @@ async fn execute_scan_task(
             }
             if scheduled && !alert_cfg.webhook_url.trim().is_empty() {
                 tokio::spawn(async move {
-                    match alerts::evaluate_and_send(&alert_cfg, &snapshot, prev_snap.as_ref()).await
+                    match alerts::evaluate_and_send_with_local_policy(
+                        &alert_cfg,
+                        &snapshot,
+                        prev_snap.as_ref(),
+                        allow_local_webhooks,
+                    )
+                    .await
                     {
                         Ok(true) => {
                             eprintln!(
@@ -655,6 +781,94 @@ struct StartScanRequest {
     stale_access_days: Option<u32>,
 }
 
+fn validate_scan_root_containment(
+    path: &Path,
+    base_scan_roots: &[PathBuf],
+    allow_missing_inside_base: bool,
+) -> Result<(), (StatusCode, String)> {
+    if base_scan_roots.is_empty() {
+        return Ok(());
+    }
+    if !path.is_absolute() {
+        return Err((StatusCode::BAD_REQUEST, "Path must be absolute".to_string()));
+    }
+    let canon_bases: Vec<PathBuf> = base_scan_roots
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    if canon_bases.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside allowed scan roots".to_string(),
+        ));
+    }
+
+    match std::fs::canonicalize(path) {
+        Ok(canon) => {
+            if canon_bases.iter().any(|b| canon.starts_with(b)) {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    "Path is outside allowed scan roots".to_string(),
+                ))
+            }
+        }
+        Err(err) if allow_missing_inside_base && err.kind() == std::io::ErrorKind::NotFound => {
+            let lex = lexical_clean(path);
+            let lex_bases: Vec<PathBuf> = base_scan_roots
+                .iter()
+                .filter(|p| p.is_absolute())
+                .map(|p| lexical_clean(p))
+                .collect();
+            let lex_inside = canon_bases
+                .iter()
+                .chain(lex_bases.iter())
+                .any(|b| lex.starts_with(b));
+            if !lex_inside {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Path is outside allowed scan roots".to_string(),
+                ));
+            }
+            // Also check for any symlink ancestor escaping base_scan_roots.
+            let mut prefix = PathBuf::new();
+            for comp in path.components() {
+                prefix.push(comp.as_os_str());
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let Ok(canon_prefix) = std::fs::canonicalize(&prefix) else {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                "Path is outside allowed scan roots".to_string(),
+                            ));
+                        };
+                        if !canon_bases.iter().any(|b| canon_prefix.starts_with(b)) {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                "Path is outside allowed scan roots".to_string(),
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            "Path is outside allowed scan roots".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(_) => Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside allowed scan roots".to_string(),
+        )),
+    }
+}
+
 async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     if body.len() > MAX_BODY_LIMIT {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
@@ -676,6 +890,11 @@ async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
     let raw_path = Path::new(trimmed);
     if !raw_path.is_absolute() {
         return api_error(StatusCode::BAD_REQUEST, "Path must be absolute");
+    }
+    if let Err((status, msg)) =
+        validate_scan_root_containment(raw_path, &state.base_scan_roots, true)
+    {
+        return api_error(status, msg);
     }
     let clean_path = lexical_clean(raw_path);
     match std::fs::metadata(&clean_path) {
@@ -730,8 +949,22 @@ async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
     let db = Arc::clone(&state.db);
     let scanner = Arc::clone(&state.scanner);
     let watcher = state.watcher.clone();
+    let active_scan_root = Arc::clone(&state.active_scan_root);
+    let allowed_media_roots = Arc::clone(&state.allowed_media_roots);
+    let allow_local_webhooks = state.allow_local_webhooks;
     tokio::spawn(async move {
-        let _ = execute_scan_task(db, scanner, watcher, clean_path, opts_override, false).await;
+        let _ = execute_scan_task(
+            db,
+            scanner,
+            watcher,
+            active_scan_root,
+            allowed_media_roots,
+            clean_path,
+            opts_override,
+            false,
+            allow_local_webhooks,
+        )
+        .await;
     });
 
     axum::Json(json!({
@@ -986,6 +1219,7 @@ async fn handle_history_item_delete(
     match tokio::task::spawn_blocking(move || db.delete_snapshot(&id_clone)).await {
         Ok(Ok(())) => {
             state.scanner.forget_latest_if_id(&id);
+            media::invalidate_allowed_media_roots(&state);
             axum::Json(json!({
                 "success": true,
                 "message": "Snapshot deleted",
@@ -1048,11 +1282,16 @@ async fn handle_history_prune(State(state): State<Arc<AppState>>, body: Bytes) -
     })
     .await
     {
-        Ok(Ok(deleted)) => axum::Json(json!({
-            "success": true,
-            "deleted": deleted,
-        }))
-        .into_response(),
+        Ok(Ok(deleted)) => {
+            if deleted > 0 {
+                media::invalidate_allowed_media_roots(&state);
+            }
+            axum::Json(json!({
+                "success": true,
+                "deleted": deleted,
+            }))
+            .into_response()
+        }
         Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1104,6 +1343,11 @@ async fn save_schedule_inner(
     if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
         return api_error(StatusCode::BAD_REQUEST, "Schedule path must be absolute");
     }
+    if let Err((status, msg)) =
+        validate_scan_root_containment(Path::new(trimmed), &state.base_scan_roots, true)
+    {
+        return api_error(status, msg);
+    }
     let clean = lexical_clean(Path::new(trimmed));
     match std::fs::metadata(&clean) {
         Ok(meta) if meta.is_dir() => {}
@@ -1140,11 +1384,14 @@ async fn save_schedule_inner(
     })
     .await
     {
-        Ok(Ok(saved)) => axum::Json(json!({
-            "success": true,
-            "schedule": saved,
-        }))
-        .into_response(),
+        Ok(Ok(saved)) => {
+            media::invalidate_allowed_media_roots(&state);
+            axum::Json(json!({
+                "success": true,
+                "schedule": saved,
+            }))
+            .into_response()
+        }
         Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1159,11 +1406,14 @@ async fn handle_schedules_delete(
     }
     let db = Arc::clone(&state.db);
     match tokio::task::spawn_blocking(move || db.delete_schedule(&id)).await {
-        Ok(Ok(())) => axum::Json(json!({
-            "success": true,
-            "message": "Schedule deleted",
-        }))
-        .into_response(),
+        Ok(Ok(())) => {
+            media::invalidate_allowed_media_roots(&state);
+            axum::Json(json!({
+                "success": true,
+                "message": "Schedule deleted",
+            }))
+            .into_response()
+        }
         Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1277,7 +1527,7 @@ async fn handle_alerts_test(State(state): State<Arc<AppState>>, body: Bytes) -> 
             .unwrap_or_default();
     }
 
-    match alerts::send_test(&target).await {
+    match alerts::send_test_with_local_policy(&target, state.allow_local_webhooks).await {
         Ok(()) => axum::Json(json!({
             "success": true,
             "message": "Test notification delivered",
@@ -1430,8 +1680,15 @@ fn build_csv_export(snap: &ScanSnapshot) -> Vec<u8> {
 }
 
 fn write_csv_field(out: &mut Vec<u8>, field: &str) {
-    if field.contains([',', '"', '\n', '\r']) {
+    let needs_formula_prefix = field
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+    if needs_formula_prefix || field.contains([',', '"', '\n', '\r']) {
         out.push(b'"');
+        if needs_formula_prefix {
+            out.push(b'\'');
+        }
         for b in field.bytes() {
             if b == b'"' {
                 out.extend_from_slice(b"\"\"");
@@ -1511,7 +1768,9 @@ fn collect_pools(root_path: &str) -> Vec<PoolInfo> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct DuplicatesRequest {
+    #[serde(alias = "scan_id")]
     snapshot_id: Option<String>,
+    #[serde(alias = "path")]
     scope_path: Option<String>,
     #[serde(alias = "min_size_bytes")]
     min_size: Option<u64>,
@@ -1521,6 +1780,10 @@ struct DuplicatesRequest {
     detect_shared_extents: Option<bool>,
     xattr_cache: Option<bool>,
     keep_policy: Option<KeepPolicy>,
+    mode: DedupeMode,
+    image_params: Option<ImageDedupeParams>,
+    video_params: Option<VideoDedupeParams>,
+    archive_params: Option<ArchiveDedupeParams>,
 }
 
 async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -1571,36 +1834,141 @@ async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> R
     let _active_guard = DedupeActiveGuard(Arc::clone(&state));
     state.dedupe_cancel.store(false, Ordering::Release);
 
-    let defaults = ExactDedupeParams::default();
-    let params = ExactDedupeParams {
-        scope_path: req.scope_path,
-        min_size: req.min_size.unwrap_or(defaults.min_size),
-        hash_algo: req.hash_algo.unwrap_or(defaults.hash_algo),
-        ignore_eadir: req.ignore_eadir.unwrap_or(defaults.ignore_eadir),
-        include_recycle: req.include_recycle.unwrap_or(defaults.include_recycle),
-        detect_shared_extents: req
-            .detect_shared_extents
-            .unwrap_or(defaults.detect_shared_extents),
-        xattr_cache: req.xattr_cache.unwrap_or(defaults.xattr_cache),
-    };
-    let policy = req.keep_policy.unwrap_or_default();
+    let policy = req.keep_policy.clone().unwrap_or_default();
+    let mode = req.mode;
 
     let state_for_task = Arc::clone(&state);
     let cancel = Arc::clone(&state.dedupe_cancel);
     let db = Arc::clone(&state.db);
 
     let res = tokio::task::spawn_blocking(move || {
-        find_exact_duplicates(&cancel, &snap, &params, Some(&db), &RealPlatform, |prog| {
+        let on_progress = |prog: DedupeProgress| {
             *state_for_task
                 .dedupe_progress
                 .lock()
                 .expect("dedupe progress lock poisoned") = prog.clone();
             let _ = state_for_task.dedupe_tx.send(prog);
-        })
+        };
+        let mut report = match mode {
+            DedupeMode::Exact => {
+                let defaults = ExactDedupeParams::default();
+                let params = ExactDedupeParams {
+                    scope_path: req.scope_path,
+                    min_size: req.min_size.unwrap_or(defaults.min_size),
+                    hash_algo: req.hash_algo.unwrap_or(defaults.hash_algo),
+                    ignore_eadir: req.ignore_eadir.unwrap_or(defaults.ignore_eadir),
+                    include_recycle: req.include_recycle.unwrap_or(defaults.include_recycle),
+                    detect_shared_extents: req
+                        .detect_shared_extents
+                        .unwrap_or(defaults.detect_shared_extents),
+                    xattr_cache: req.xattr_cache.unwrap_or(defaults.xattr_cache),
+                };
+                find_exact_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+            DedupeMode::Image => {
+                let had_sub = req.image_params.is_some();
+                let mut params = req.image_params.unwrap_or_default();
+                if params.scope_path.is_none() {
+                    params.scope_path = req.scope_path;
+                }
+                if !had_sub {
+                    if let Some(ms) = req.min_size {
+                        params.min_size = ms;
+                    }
+                    if let Some(ig) = req.ignore_eadir {
+                        params.ignore_eadir = ig;
+                    }
+                    if let Some(ir) = req.include_recycle {
+                        params.include_recycle = ir;
+                    }
+                } else if params.min_size == 0
+                    && let Some(ms) = req.min_size
+                {
+                    params.min_size = ms;
+                }
+                find_image_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+            DedupeMode::Video => {
+                let had_sub = req.video_params.is_some();
+                let mut params = req.video_params.unwrap_or_default();
+                if params.scope_path.is_none() {
+                    params.scope_path = req.scope_path;
+                }
+                if !had_sub {
+                    if let Some(ms) = req.min_size {
+                        params.min_size = ms;
+                    }
+                    if let Some(ig) = req.ignore_eadir {
+                        params.ignore_eadir = ig;
+                    }
+                    if let Some(ir) = req.include_recycle {
+                        params.include_recycle = ir;
+                    }
+                } else if params.min_size == 0
+                    && let Some(ms) = req.min_size
+                {
+                    params.min_size = ms;
+                }
+                find_video_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+            DedupeMode::Archive => {
+                let had_sub = req.archive_params.is_some();
+                let mut params = req.archive_params.unwrap_or_default();
+                if params.scope_path.is_none() {
+                    params.scope_path = req.scope_path;
+                }
+                if !had_sub {
+                    if let Some(ms) = req.min_size {
+                        params.min_size = ms;
+                    }
+                    if let Some(ig) = req.ignore_eadir {
+                        params.ignore_eadir = ig;
+                    }
+                    if let Some(ir) = req.include_recycle {
+                        params.include_recycle = ir;
+                    }
+                } else if params.min_size == ArchiveDedupeParams::default().min_size
+                    && let Some(ms) = req.min_size
+                {
+                    params.min_size = ms;
+                }
+                find_archive_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+        }?;
+        apply_keep_policy(&mut report, &policy);
+        Ok::<DuplicateReport, String>(report)
     })
     .await;
 
-    let mut report = match res {
+    let report = match res {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
             let err_prog = DedupeProgress {
@@ -1619,11 +1987,11 @@ async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> R
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    apply_keep_policy(&mut report, &policy);
     *state
         .latest_dedupe
         .lock()
         .expect("latest dedupe lock poisoned") = Some(report.clone());
+    media::invalidate_allowed_media_roots(&state);
 
     axum::Json(report).into_response()
 }
@@ -1682,15 +2050,61 @@ async fn handle_duplicates_rank(State(state): State<Arc<AppState>>, body: Bytes)
         }
     };
 
-    let mut guard = state
+    let Some(mut report) = state
         .latest_dedupe
         .lock()
-        .expect("latest dedupe lock poisoned");
-    let Some(ref mut report) = *guard else {
+        .expect("latest dedupe lock poisoned")
+        .clone()
+    else {
         return api_error(StatusCode::NOT_FOUND, "No duplicate report available yet");
     };
-    apply_keep_policy(report, &policy);
-    axum::Json(report.clone()).into_response()
+
+    let ranked = match tokio::task::spawn_blocking(move || {
+        apply_keep_policy(&mut report, &policy);
+        report
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    *state
+        .latest_dedupe
+        .lock()
+        .expect("latest dedupe lock poisoned") = Some(ranked.clone());
+    axum::Json(ranked).into_response()
+}
+
+fn validate_remediation_scan_roots(
+    req: &RemediationRequest,
+    base_scan_roots: &[PathBuf],
+) -> Result<(), (StatusCode, String)> {
+    if base_scan_roots.is_empty() {
+        return Ok(());
+    }
+    if req.scan_root.trim().is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "scan_root must be within allowed scan roots".to_string(),
+        ));
+    }
+    validate_scan_root_containment(Path::new(req.scan_root.trim()), base_scan_roots, false)?;
+    for op in &req.operations {
+        let keeper_raw = op.keeper_path.trim();
+        let keeper_disk = if Path::new(keeper_raw).exists() {
+            keeper_raw
+        } else if let Some((container, _)) = keeper_raw.split_once("::") {
+            container.trim()
+        } else {
+            keeper_raw
+        };
+        validate_scan_root_containment(Path::new(keeper_disk), base_scan_roots, false)?;
+        for target in &op.target_paths {
+            validate_scan_root_containment(Path::new(target.trim()), base_scan_roots, false)?;
+        }
+    }
+    Ok(())
 }
 
 async fn default_scan_root(state: &AppState) -> String {
@@ -1716,6 +2130,9 @@ async fn handle_remediate_plan(State(state): State<Arc<AppState>>, body: Bytes) 
     req.dry_run = true;
     if req.scan_root.trim().is_empty() {
         req.scan_root = default_scan_root(&state).await;
+    }
+    if let Err((status, msg)) = validate_remediation_scan_roots(&req, &state.base_scan_roots) {
+        return api_error(status, msg);
     }
 
     match tokio::task::spawn_blocking(move || plan_remediation(&req, &RealPlatform)).await {
@@ -1756,9 +2173,22 @@ fn apply_remediation_outcome_to_report(
                 if !group.items.iter().any(|i| i.is_keeper) {
                     group.items[0].is_keeper = true;
                 }
-                group.reclaimable_bytes = group
-                    .size
-                    .saturating_mul(group.items.len().saturating_sub(1) as u64);
+                group.reclaimable_bytes =
+                    if matches!(group.kind, DedupeGroupKind::Image | DedupeGroupKind::Video) {
+                        if let Some(keeper) = group.items.iter().find(|i| i.is_keeper) {
+                            group.size = keeper.size;
+                        }
+                        group
+                            .items
+                            .iter()
+                            .filter(|i| !i.is_keeper)
+                            .map(|i| i.size)
+                            .fold(0u64, u64::saturating_add)
+                    } else {
+                        group
+                            .size
+                            .saturating_mul(group.items.len().saturating_sub(1) as u64)
+                    };
                 let freed = freed_by_group.get(group.id.as_str()).copied().unwrap_or(0);
                 group.physical_reclaimable_bytes = if group.already_reflinked {
                     0
@@ -1814,7 +2244,7 @@ fn apply_remediation_outcome_to_report(
     report.file_groups_count = report
         .groups
         .iter()
-        .filter(|g| g.kind == DedupeGroupKind::File)
+        .filter(|g| g.kind != DedupeGroupKind::Folder)
         .count();
     report.duplicate_files_count = report
         .groups
@@ -1841,6 +2271,9 @@ async fn handle_remediate_execute(State(state): State<Arc<AppState>>, body: Byte
     };
     if req.scan_root.trim().is_empty() {
         req.scan_root = default_scan_root(&state).await;
+    }
+    if let Err((status, msg)) = validate_remediation_scan_roots(&req, &state.base_scan_roots) {
+        return api_error(status, msg);
     }
 
     let action = req.action;
@@ -1910,20 +2343,33 @@ async fn handle_static_fallback(
     let rel_path = sanitize_static_rel_path(raw_path);
 
     if let Some(ref web_dir) = state.web_dir {
+        let Ok(canon_web_dir) = std::fs::canonicalize(web_dir) else {
+            return (StatusCode::NOT_FOUND, "Not Found").into_response();
+        };
         if let Some(ref rel) = rel_path
             && !rel.is_empty()
             && *rel != "index.html"
         {
             let disk_path = web_dir.join(rel);
-            if disk_path.is_file()
-                && let Ok(bytes) = tokio::fs::read(&disk_path).await
-            {
-                return static_asset_response(rel, bytes);
+            if std::fs::symlink_metadata(&disk_path).is_ok() {
+                let Ok(canon_disk) = std::fs::canonicalize(&disk_path) else {
+                    return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+                };
+                if !canon_disk.starts_with(&canon_web_dir) {
+                    return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+                }
+                if canon_disk.is_file()
+                    && let Ok(bytes) = tokio::fs::read(&canon_disk).await
+                {
+                    return static_asset_response(rel, bytes);
+                }
             }
         }
         let index_path = web_dir.join("index.html");
-        if index_path.is_file()
-            && let Ok(bytes) = tokio::fs::read(&index_path).await
+        if let Ok(canon_index) = std::fs::canonicalize(&index_path)
+            && canon_index.starts_with(&canon_web_dir)
+            && canon_index.is_file()
+            && let Ok(bytes) = tokio::fs::read(&canon_index).await
         {
             return html_index_response(bytes);
         }
@@ -2042,7 +2488,7 @@ mod tests {
         fs::create_dir_all(&db_dir).expect("create db dir");
         let db = Arc::new(Database::new_unchecked_for_test(&db_dir).expect("init db"));
         let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
-        let state = AppState::new(db, scanner, "2.0.0-m1");
+        let state = AppState::new(db, scanner, env!("CARGO_PKG_VERSION"));
         let router = build_router(Arc::clone(&state));
         (dir, state, router)
     }
@@ -2133,7 +2579,8 @@ mod tests {
         let (status_ref, _, _) = send(&router, req_ref).await;
         assert_eq!(status_ref, StatusCode::FORBIDDEN);
 
-        let req_same_host = Request::builder()
+        // Strict host:port matching rejects port mismatches by default.
+        let req_port_mismatch = Request::builder()
             .method(Method::POST)
             .uri("/api/scan")
             .header(header::HOST, "localhost:8742")
@@ -2141,9 +2588,61 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"path":"relative/invalid"}"#))
             .unwrap();
-        let (status_same, _, _) = send(&router, req_same_host).await;
-        assert_ne!(status_same, StatusCode::FORBIDDEN);
+        let (status_mismatch, _, _) = send(&router, req_port_mismatch).await;
+        assert_eq!(status_mismatch, StatusCode::FORBIDDEN);
+
+        // Exact host:port match passes CSRF and reaches handler validation.
+        let req_same_origin = Request::builder()
+            .method(Method::POST)
+            .uri("/api/scan")
+            .header(header::HOST, "localhost:8742")
+            .header(header::ORIGIN, "http://localhost:8742")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"path":"relative/invalid"}"#))
+            .unwrap();
+        let (status_same, _, _) = send(&router, req_same_origin).await;
         assert_eq!(status_same, StatusCode::BAD_REQUEST);
+
+        // Dev CORS opt-in allows port mismatch on same hostname.
+        let mut dev_headers = axum::http::HeaderMap::new();
+        dev_headers.insert(header::HOST, "localhost:8742".parse().unwrap());
+        dev_headers.insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
+        assert!(!super::same_origin_with_dev_cors(&dev_headers, false));
+        assert!(super::same_origin_with_dev_cors(&dev_headers, true));
+
+        // Sec-Fetch-Site: same-site is rejected; same-origin and none are accepted.
+        let req_same_site = Request::builder()
+            .method(Method::POST)
+            .uri("/api/scan")
+            .header(header::HOST, "localhost:8742")
+            .header("sec-fetch-site", "same-site")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"path":"relative/invalid"}"#))
+            .unwrap();
+        let (status_same_site, _, _) = send(&router, req_same_site).await;
+        assert_eq!(status_same_site, StatusCode::FORBIDDEN);
+
+        let req_sf_same_origin = Request::builder()
+            .method(Method::POST)
+            .uri("/api/scan")
+            .header(header::HOST, "localhost:8742")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"path":"relative/invalid"}"#))
+            .unwrap();
+        let (status_sf_ok, _, _) = send(&router, req_sf_same_origin).await;
+        assert_eq!(status_sf_ok, StatusCode::BAD_REQUEST);
+
+        let req_sf_none = Request::builder()
+            .method(Method::POST)
+            .uri("/api/scan")
+            .header(header::HOST, "localhost:8742")
+            .header("sec-fetch-site", "none")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"path":"relative/invalid"}"#))
+            .unwrap();
+        let (status_sf_none, _, _) = send(&router, req_sf_none).await;
+        assert_eq!(status_sf_none, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -2619,6 +3118,7 @@ mod tests {
             in_recycle: false,
             is_keeper,
             locked_keeper: false,
+            ..Default::default()
         };
 
         let mut report = DuplicateReport {
@@ -2640,6 +3140,7 @@ mod tests {
                     mk_item("/vol/t1.bin", false),
                     mk_item("/vol/t2.bin", false),
                 ],
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -2702,10 +3203,52 @@ mod tests {
 
     #[tokio::test]
     async fn alerts_test_posts_slack_discord_json_to_mock_listener() {
-        let (_dir, _state, router) = test_app();
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
+        let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let webhook_url = format!("http://{addr}/webhook");
+
+        // Loopback webhook must be blocked by default.
+        let default_state = AppState::with_options_and_config(
+            Arc::clone(&db),
+            Arc::clone(&scanner),
+            None,
+            None,
+            Vec::new(),
+            false,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let default_router = build_router(default_state);
+        let (st_blocked, _, err_blocked) = send_json(
+            &default_router,
+            Method::POST,
+            "/api/alerts/test",
+            Some(json!({ "webhook_url": webhook_url })),
+            None,
+        )
+        .await;
+        assert_eq!(st_blocked, StatusCode::BAD_REQUEST);
+        assert!(
+            err_blocked["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("blocked"))
+        );
+
+        let local_allowed_state = AppState::with_options_and_config(
+            db,
+            scanner,
+            None,
+            None,
+            Vec::new(),
+            true,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let router = build_router(local_allowed_state);
 
         let server_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -2781,7 +3324,8 @@ mod tests {
 
         let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
         let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
-        let state = AppState::with_options(db, scanner, None, Some(web_dir), "2.0.0-m1");
+        let state =
+            AppState::with_options(db, scanner, None, Some(web_dir), env!("CARGO_PKG_VERSION"));
         let router = build_router(state);
 
         let (st, hdr, body) = send(
@@ -3037,5 +3581,1045 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(saved["settings"]["treemap_color_by"], "class");
+    }
+
+    fn url_encode_query_value(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn test_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&test_crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        let mut png = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(2); // RGB
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+
+        let mut raw_rows = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+        for y in 0..height {
+            raw_rows.push(0); // filter none
+            let fy = y as f32 / height.max(1) as f32;
+            for x in 0..width {
+                let fx = x as f32 / width.max(1) as f32;
+                let (r, g, b) = if fy < 0.45 {
+                    let dx = fx - 0.72;
+                    let dy = fy - 0.20;
+                    if dx * dx + dy * dy < 0.008 {
+                        (255, 242, 160)
+                    } else {
+                        (
+                            (70.0 + 70.0 * fx) as u8,
+                            (130.0 + 60.0 * (1.0 - fy)) as u8,
+                            (210.0 + 35.0 * (1.0 - fy)) as u8,
+                        )
+                    }
+                } else if fy < 0.65 {
+                    let ridge = 0.45 + 0.14 * ((fx * 9.0).sin() * 0.5 + 0.5);
+                    if fy < ridge {
+                        (115, 160, 215)
+                    } else {
+                        (62, 74, 88)
+                    }
+                } else if (0.15..0.32).contains(&fx) && (0.68..0.88).contains(&fy) {
+                    (175, 55, 45)
+                } else {
+                    (
+                        (45.0 + 30.0 * fx) as u8,
+                        (125.0 + 40.0 * (1.0 - fy)) as u8,
+                        48,
+                    )
+                };
+                raw_rows.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&raw_rows).unwrap();
+        let idat = enc.finish().unwrap();
+        png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn make_stored_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        let crc = test_crc32(data);
+        let size = data.len() as u32;
+        let name_bytes = entry_name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn multi_mode_duplicates_supports_exact_image_video_and_archive() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("multi_tier");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+
+        // Exact duplicates
+        let exact_bytes = vec![0x42u8; 4096];
+        fs::write(root.join("a/exact_a.bin"), &exact_bytes).unwrap();
+        fs::write(root.join("b/exact_b.bin"), &exact_bytes).unwrap();
+
+        // Image duplicates (different resolutions, identical visual content)
+        let png_hi = make_test_png(128, 64);
+        let png_lo = make_test_png(96, 48);
+        fs::write(root.join("a/photo.png"), &png_hi).unwrap();
+        fs::write(root.join("b/photo_small.png"), &png_lo).unwrap();
+
+        // Archive + unpacked file duplicate
+        let archived_payload = vec![0x7Au8; 2048];
+        let zip_bytes = make_stored_zip("docs/manual.bin", &archived_payload);
+        fs::write(root.join("a/bundle.zip"), &zip_bytes).unwrap();
+        fs::write(root.join("b/manual.bin"), &archived_payload).unwrap();
+
+        // Dummy video files so video mode exercises scan+dispatch cleanly even without ffmpeg
+        fs::write(root.join("a/clip.mp4"), vec![0u8; 2048]).unwrap();
+        fs::write(root.join("b/clip2.mp4"), vec![0u8; 2048]).unwrap();
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        // 1. Exact mode
+        let (st, _, exact_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({ "mode": "exact", "min_size": 1024 })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(exact_rep["mode"], "exact");
+        assert!(exact_rep["groups_count"].as_u64().unwrap() >= 1);
+
+        // 2. Image mode
+        let (st, _, img_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({
+                "mode": "image",
+                "image_params": { "hash_type": "p_hash", "similarity_pct": 90.0 }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(img_rep["mode"], "image");
+        assert_eq!(img_rep["groups_count"], 1);
+        assert_eq!(img_rep["groups"][0]["kind"], "image");
+
+        // 3. Archive mode
+        let (st, _, arc_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({
+                "mode": "archive",
+                "min_size": 1024,
+                "archive_params": { "archive_mode": "header_crc_xray" }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(arc_rep["mode"], "archive");
+        assert!(arc_rep["groups_count"].as_u64().unwrap() >= 1);
+
+        // 4. Video mode
+        let (st, _, vid_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({
+                "mode": "video",
+                "video_params": { "hwaccel": "none", "min_size": 512 }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(vid_rep["mode"], "video");
+    }
+
+    #[tokio::test]
+    async fn media_capabilities_image_preview_and_path_confinement() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("media_root");
+        let outside = dir.path().join("outside_secret");
+        fs::create_dir_all(root.join("photos")).unwrap();
+        fs::create_dir_all(root.join("@eaDir")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let png_bytes = make_test_png(200, 100);
+        let img_path = root.join("photos/sample.png");
+        fs::write(&img_path, &png_bytes).unwrap();
+
+        let corrupt_jpg = root.join("photos/corrupt.jpg");
+        let corrupt_bytes = b"\xFF\xD8\xFF\xE0not_a_real_jpeg_stream";
+        fs::write(&corrupt_jpg, corrupt_bytes).unwrap();
+
+        let txt_path = root.join("photos/notes.txt");
+        fs::write(&txt_path, b"not an image").unwrap();
+
+        let eadir_img = root.join("@eaDir/thumb.jpg");
+        fs::write(&eadir_img, &png_bytes).unwrap();
+
+        let secret_png = outside.join("secret.png");
+        fs::write(&secret_png, &png_bytes).unwrap();
+
+        #[cfg(unix)]
+        let symlink_escape = {
+            let link = root.join("photos/escape.png");
+            std::os::unix::fs::symlink(&secret_png, &link).unwrap();
+            link
+        };
+
+        // Scan root so it becomes an authorized snapshot root.
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        // Capabilities endpoint
+        let (st, _, caps) =
+            send_json(&router, Method::GET, "/api/media/capabilities", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(caps["ffmpeg_available"].is_boolean());
+        assert!(caps["hwaccels"].is_array());
+        assert!(caps["vaapi"].is_boolean());
+        assert!(caps["qsv"].is_boolean());
+        assert!(caps["onnx_model_available"].is_boolean());
+
+        // Resized PNG preview (200x100 with max_dim=64 -> 64x32)
+        let img_uri = format!(
+            "/api/media/image?path={}&max_dim=64",
+            url_encode_query_value(&img_path.to_string_lossy())
+        );
+        let (st, hdr, body) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&img_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdr.get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(
+            hdr.get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=300"
+        );
+        assert_eq!(hdr.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+        let out_w = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+        let out_h = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+        assert_eq!((out_w, out_h), (64, 32));
+
+        // raw=1 returns original bytes verbatim
+        let raw_uri = format!(
+            "/api/media/image?path={}&raw=1",
+            url_encode_query_value(&img_path.to_string_lossy())
+        );
+        let (st_raw, _, body_raw) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&raw_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_raw, StatusCode::OK);
+        assert_eq!(body_raw, png_bytes);
+
+        // Corrupt JPEG returns 422 Unprocessable Entity by default (without raw=1)
+        let corrupt_uri = format!(
+            "/api/media/image?path={}",
+            url_encode_query_value(&corrupt_jpg.to_string_lossy())
+        );
+        let (st_corrupt, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&corrupt_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_corrupt, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Corrupt JPEG with raw=1 still serves the raw bytes
+        let corrupt_raw_uri = format!(
+            "/api/media/image?path={}&raw=1",
+            url_encode_query_value(&corrupt_jpg.to_string_lossy())
+        );
+        let (st_corrupt_raw, hdr_corrupt, body_corrupt) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&corrupt_raw_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_corrupt_raw, StatusCode::OK);
+        assert_eq!(hdr_corrupt.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert_eq!(body_corrupt, corrupt_bytes);
+
+        // Reject path traversal & outside files
+        for bad in [
+            "/etc/passwd".to_string(),
+            format!("{}/../../etc/passwd", root.display()),
+            secret_png.to_string_lossy().into_owned(),
+            eadir_img.to_string_lossy().into_owned(),
+            root.join("photos").to_string_lossy().into_owned(),
+        ] {
+            let uri = format!("/api/media/image?path={}", url_encode_query_value(&bad));
+            let (st_bad, _, _) = send(
+                &router,
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "localhost:8742")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_bad, StatusCode::FORBIDDEN, "must reject {bad}");
+        }
+
+        #[cfg(unix)]
+        {
+            let uri = format!(
+                "/api/media/image?path={}",
+                url_encode_query_value(&symlink_escape.to_string_lossy())
+            );
+            let (st_sym, _, _) = send(
+                &router,
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "localhost:8742")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_sym, StatusCode::FORBIDDEN);
+        }
+
+        // Reject .txt non-image file
+        let txt_uri = format!(
+            "/api/media/image?path={}",
+            url_encode_query_value(&txt_path.to_string_lossy())
+        );
+        let (st_txt, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&txt_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_txt, StatusCode::BAD_REQUEST);
+
+        // Auth enforcement when password is enabled
+        let (st_pw, hdr_pw, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/auth/password",
+            Some(json!({ "current_password": "", "new_password": "secret123" })),
+            None,
+        )
+        .await;
+        assert_eq!(st_pw, StatusCode::OK);
+        let cookie = hdr_pw
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (st_unauth, _, _) =
+            send_json(&router, Method::GET, "/api/media/capabilities", None, None).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        let (st_unauth_img, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&img_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth_img, StatusCode::UNAUTHORIZED);
+
+        let (st_auth_img, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&img_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_auth_img, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn media_video_range_streaming_and_gzip_skip() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("video_root");
+        fs::create_dir_all(&root).unwrap();
+
+        let payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        let video_path = root.join("sample.mp4");
+        fs::write(&video_path, &payload).unwrap();
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        let video_uri = format!(
+            "/api/media/video?path={}",
+            url_encode_query_value(&video_path.to_string_lossy())
+        );
+
+        // Full 200 OK (with Accept-Encoding: gzip -> must NOT compress /api/media/*)
+        let (st_full, hdr_full, body_full) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_full, StatusCode::OK);
+        assert_eq!(hdr_full.get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(hdr_full.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(hdr_full.get(header::CONTENT_LENGTH).unwrap(), "1024");
+        assert!(hdr_full.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body_full, payload);
+
+        // HEAD request skips gzip and preserves Content-Length
+        let (st_head, hdr_head, body_head) = send(
+            &router,
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_head, StatusCode::OK);
+        assert!(hdr_head.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(hdr_head.get(header::CONTENT_LENGTH).unwrap(), "1024");
+        assert!(body_head.is_empty());
+
+        // Range: bytes=0-15 -> 206 Partial Content
+        let (st_part, hdr_part, body_part) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::RANGE, "bytes=0-15")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_part, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            hdr_part.get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-15/1024"
+        );
+        assert_eq!(hdr_part.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(hdr_part.get(header::CONTENT_LENGTH).unwrap(), "16");
+        assert_eq!(
+            hdr_part.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert!(hdr_part.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body_part, &payload[0..16]);
+
+        // Range: bytes=-10 -> last 10 bytes
+        let (st_suf, hdr_suf, body_suf) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::RANGE, "bytes=-10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_suf, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            hdr_suf.get(header::CONTENT_RANGE).unwrap(),
+            "bytes 1014-1023/1024"
+        );
+        assert_eq!(body_suf, &payload[1014..1024]);
+
+        // Unsatisfiable range -> 416
+        let (st_416, hdr_416, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::RANGE, "bytes=999999-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_416, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(hdr_416.get(header::CONTENT_RANGE).unwrap(), "bytes */1024");
+
+        // Reject path traversal on video endpoint
+        let (st_trav, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/media/video?path=/etc/passwd")
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_trav, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn scan_roots_env_enforces_containment_across_endpoints() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let allowed_root = dir.path().join("allowed");
+        let outside_root = dir.path().join("outside");
+        fs::create_dir_all(&db_dir).unwrap();
+        fs::create_dir_all(&allowed_root).unwrap();
+        fs::create_dir_all(&outside_root).unwrap();
+
+        let png = make_test_png(32, 32);
+        let inside_png = allowed_root.join("ok.png");
+        let outside_png = outside_root.join("secret.png");
+        let keeper_ok = allowed_root.join("k.bin");
+        let outside_target = outside_root.join("t.bin");
+        fs::write(&inside_png, &png).unwrap();
+        fs::write(&outside_png, &png).unwrap();
+        fs::write(&keeper_ok, vec![1u8; 256]).unwrap();
+        fs::write(&outside_target, vec![1u8; 256]).unwrap();
+
+        let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
+        let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+
+        // Pre-populate DB with an outside snapshot and schedule to ensure media.rs never promotes them.
+        let outside_snap = scanner
+            .scan_path(&outside_root, ScanOptions::default())
+            .unwrap();
+        db.save_snapshot(&outside_snap).unwrap();
+        let mut outside_sched = syndirstat_core::models::ScanSchedule {
+            path: outside_root.to_string_lossy().into_owned(),
+            frequency: "daily".into(),
+            hour: 3,
+            minute: 0,
+            weekday: 0,
+            enabled: true,
+            ..Default::default()
+        };
+        db.save_schedule(&mut outside_sched).unwrap();
+
+        let state = AppState::with_options_and_config(
+            db,
+            scanner,
+            None,
+            None,
+            vec![allowed_root.clone()],
+            false,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let router = build_router(state);
+
+        // /api/scan rejects outside root
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": outside_root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // /api/schedules rejects outside root
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/schedules",
+            Some(json!({ "path": outside_root, "frequency": "daily" })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // /api/remediate/plan rejects outside scan_root and outside target_paths
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/remediate/plan",
+            Some(json!({
+                "action": "recycle",
+                "scan_root": outside_root,
+                "operations": [{
+                    "group_id": "g1",
+                    "keeper_path": keeper_ok,
+                    "target_paths": [outside_target]
+                }]
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/remediate/plan",
+            Some(json!({
+                "action": "recycle",
+                "scan_root": allowed_root,
+                "operations": [{
+                    "group_id": "g1",
+                    "keeper_path": keeper_ok,
+                    "target_paths": [outside_target]
+                }]
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // /api/remediate/execute rejects outside target_paths
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/remediate/execute",
+            Some(json!({
+                "action": "recycle",
+                "dry_run": true,
+                "scan_root": allowed_root,
+                "operations": [{
+                    "group_id": "g1",
+                    "keeper_path": keeper_ok,
+                    "target_paths": [outside_target]
+                }]
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // /api/media/image must NOT promote outside DB snapshot/schedule root
+        let out_uri = format!(
+            "/api/media/image?path={}",
+            url_encode_query_value(&outside_png.to_string_lossy())
+        );
+        let (st_out_media, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&out_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_out_media, StatusCode::FORBIDDEN);
+
+        // Allowed root works for both /api/scan and /api/media/image
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": allowed_root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        let in_uri = format!(
+            "/api/media/image?path={}",
+            url_encode_query_value(&inside_png.to_string_lossy())
+        );
+        let (st_in_media, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&in_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_in_media, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn csv_export_escapes_formula_injection_and_logout_revokes_cookie() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("csv_root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("=cmd.txt"), b"x").unwrap();
+
+        // Direct write_csv_field coverage
+        let mut buf = Vec::new();
+        super::write_csv_field(&mut buf, "=SUM(A1)");
+        assert_eq!(String::from_utf8(buf).unwrap(), "\"'=SUM(A1)\"");
+        for prefix in ["+1", "-2", "@foo", "\tbar", "\rbaz"] {
+            let mut b = Vec::new();
+            super::write_csv_field(&mut b, prefix);
+            let s = String::from_utf8(b).unwrap();
+            assert!(s.starts_with("\"'"), "must prefix-quote {prefix}: {s}");
+        }
+
+        // End-to-end /api/export?format=csv escaping
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        let (st_csv, _, body_csv) = send(
+            &router,
+            Request::builder()
+                .uri("/api/export?format=csv")
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_csv, StatusCode::OK);
+        let csv_text = String::from_utf8(body_csv).unwrap();
+        assert!(csv_text.contains("\"'=cmd.txt\""));
+
+        // Auth logout revokes existing cookie server-side
+        let (st, hdr, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/auth/password",
+            Some(json!({ "current_password": "", "new_password": "secret123" })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let cookie = hdr
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (st_ok, _, _) =
+            send_json(&router, Method::GET, "/api/volumes", None, Some(&cookie)).await;
+        assert_eq!(st_ok, StatusCode::OK);
+
+        let (st_logout, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/auth/logout",
+            None,
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(st_logout, StatusCode::OK);
+
+        let (st_revoked, _, _) =
+            send_json(&router, Method::GET, "/api/volumes", None, Some(&cookie)).await;
+        assert_eq!(st_revoked, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn apply_remediation_outcome_computes_image_video_reclaimable_bytes_and_counts() {
+        use syndirstat_core::models::{DuplicateGroup, DuplicateItem};
+        use syndirstat_core::remediate::ItemOutcome;
+
+        let mk = |path: &str, size: u64, is_keeper: bool| DuplicateItem {
+            path: path.to_string(),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            size,
+            allocated: size,
+            mtime: 100,
+            dev: 1,
+            ino: 1,
+            is_keeper,
+            ..Default::default()
+        };
+
+        let mut report = DuplicateReport {
+            groups_count: 2,
+            file_groups_count: 2,
+            duplicate_files_count: 4,
+            reclaimable_bytes: 10_500,
+            physical_reclaimable_bytes: 10_500,
+            groups: vec![
+                DuplicateGroup {
+                    id: "img1".to_string(),
+                    kind: DedupeGroupKind::Image,
+                    size: 5000,
+                    reclaimable_bytes: 3500,
+                    physical_reclaimable_bytes: 3500,
+                    items: vec![
+                        mk("/vol/img_keep.png", 5000, true),
+                        mk("/vol/img_a.png", 2000, false),
+                        mk("/vol/img_b.png", 1500, false),
+                    ],
+                    ..Default::default()
+                },
+                DuplicateGroup {
+                    id: "vid1".to_string(),
+                    kind: DedupeGroupKind::Video,
+                    size: 10_000,
+                    reclaimable_bytes: 7000,
+                    physical_reclaimable_bytes: 7000,
+                    items: vec![
+                        mk("/vol/vid_keep.mp4", 10_000, true),
+                        mk("/vol/vid_a.mp4", 4000, false),
+                        mk("/vol/vid_b.mp4", 3000, false),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let outcome = RemediationOutcome {
+            dry_run: false,
+            succeeded: 1,
+            failed: 0,
+            apparent_bytes: 2000,
+            physical_freed_bytes: 2000,
+            results: vec![ItemOutcome {
+                group_id: "img1".to_string(),
+                keeper_path: "/vol/img_keep.png".to_string(),
+                target_path: "/vol/img_a.png".to_string(),
+                dest_path: Some("/vol/#recycle/img_a.png".to_string()),
+                succeeded: true,
+                skipped: false,
+                apparent_bytes: 2000,
+                physical_freed_bytes: 2000,
+                error: None,
+            }],
+        };
+
+        apply_remediation_outcome_to_report(&mut report, RemediationAction::Recycle, &outcome);
+        assert_eq!(report.groups[0].reclaimable_bytes, 1500);
+        assert_eq!(report.groups[1].reclaimable_bytes, 7000);
+        assert_eq!(report.file_groups_count, 2);
+        assert_eq!(report.folder_groups_count, 0);
+        assert_eq!(report.reclaimable_bytes, 8500);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn media_dangling_symlink_and_static_fallback_escape_return_forbidden() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let web_dir = dir.path().join("web");
+        let scan_root = dir.path().join("scan");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&db_dir).unwrap();
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::create_dir_all(&scan_root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        fs::write(web_dir.join("index.html"), "<html>ok</html>").unwrap();
+        let secret_txt = outside_dir.join("secret.txt");
+        fs::write(&secret_txt, "top-secret").unwrap();
+        std::os::unix::fs::symlink(&secret_txt, web_dir.join("escape.txt")).unwrap();
+
+        let existing_out_png = outside_dir.join("exists.png");
+        fs::write(&existing_out_png, make_test_png(16, 16)).unwrap();
+        let missing_out_png = outside_dir.join("does_not_exist.png");
+        let link_existing = scan_root.join("link_existing.png");
+        let link_dangling = scan_root.join("link_dangling.png");
+        std::os::unix::fs::symlink(&existing_out_png, &link_existing).unwrap();
+        std::os::unix::fs::symlink(&missing_out_png, &link_dangling).unwrap();
+
+        let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
+        let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+        let state =
+            AppState::with_options(db, scanner, None, Some(web_dir), env!("CARGO_PKG_VERSION"));
+        let router = build_router(state);
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": scan_root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        // Static fallback symlink escape is rejected with 403
+        let (st_static, _, body_static) = send(
+            &router,
+            Request::builder()
+                .uri("/escape.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_static, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&body_static).contains("top-secret"));
+
+        // Both existing and dangling symlink escapes return uniform 403 Forbidden
+        for p in [link_existing, link_dangling] {
+            let uri = format!(
+                "/api/media/image?path={}",
+                url_encode_query_value(&p.to_string_lossy())
+            );
+            let (st_media, _, _) = send(
+                &router,
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "localhost:8742")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_media, StatusCode::FORBIDDEN);
+        }
     }
 }

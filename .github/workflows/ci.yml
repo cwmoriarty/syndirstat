@@ -40,6 +40,15 @@ jobs:
       - name: Install cargo-zigbuild and cargo-deny
         run: cargo install cargo-zigbuild cargo-deny --locked
 
+      - name: Cache static LGPLv2.1 FFmpeg binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/bin/ffmpeg-amd64
+            build/bin/ffmpeg-arm64
+            build/ffmpeg-cache/ffmpeg-7.1.1.tar.xz
+          key: ffmpeg-7.1.1-musl-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
       - name: Build Web UI
         run: |
           cd web
@@ -58,11 +67,21 @@ jobs:
           chmod +x scripts/*.sh packaging/scripts/*
           ./scripts/build.sh
           ./scripts/package.sh
+          test -x build/bin/syndirstat-amd64
+          test -x build/bin/syndirstat-arm64
+          test -x build/bin/syndirstat-tui-amd64
+          test -x build/bin/syndirstat-tui-arm64
+          test -x build/bin/ffmpeg-amd64
+          test -x build/bin/ffmpeg-arm64
           for spk in packages/syndirstat/*.spk; do
             tar -tf "$spk" | grep -q "INFO"
             tar -tf "$spk" | grep -q "package.tgz"
             tar -tf "$spk" | grep -q "scripts/start-stop-status"
             tar -tf "$spk" | grep -q "conf/privilege"
+            tar -xOf "$spk" package.tgz | tar -tz | grep -q "bin/syndirstat"
+            tar -xOf "$spk" package.tgz | tar -tz | grep -q "bin/syndirstat-tui"
+            tar -xOf "$spk" package.tgz | tar -tz | grep -q "bin/ffmpeg"
+            tar -xOf "$spk" package.tgz | tar -tz | grep -q "THIRD_PARTY_LICENSES.txt"
           done
 
   docker-ghcr:
@@ -96,5 +115,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/cwmoriarty/syndirstat:2.0.0
+            ghcr.io/cwmoriarty/syndirstat:3.0.0
             ghcr.io/cwmoriarty/syndirstat:latest

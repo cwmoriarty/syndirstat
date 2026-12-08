@@ -24,9 +24,9 @@
 For offline NAS systems or manual installation:
 
 1. Download the appropriate `.spk` from [https://cpan.zip](https://cpan.zip):
-   - **Universal (x86_64 + ARM64)**: `syn-dirstat-all-2.0.0.spk`
-   - **Intel / AMD 64-bit**: `syn-dirstat-x86_64-2.0.0.spk`
-   - **ARM 64-bit**: `syn-dirstat-arm64-2.0.0.spk`
+   - **Universal (x86_64 + ARM64)**: `syn-dirstat-all-3.0.0.spk`
+   - **Intel / AMD 64-bit**: `syn-dirstat-x86_64-3.0.0.spk`
+   - **ARM 64-bit**: `syn-dirstat-arm64-3.0.0.spk`
 2. Open DSM **Package Center** and click **Manual Install**.
 3. Select the downloaded `.spk` file and complete the wizard.
 

@@ -1,8 +1,10 @@
+pub mod archive;
 pub mod bloat;
 pub mod db;
 pub mod dedupe;
 pub mod diff;
 pub mod governor;
+pub mod image_dedupe;
 pub mod io_sched;
 pub mod models;
 pub mod platform;
@@ -10,4 +12,5 @@ pub mod remediate;
 pub mod scanner;
 pub mod tree;
 pub mod tree_json;
+pub mod video_dedupe;
 pub mod volumes;
