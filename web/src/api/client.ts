@@ -5,10 +5,11 @@ import {
   ComparisonResult,
   DedupeProgress,
   DuplicateReport,
-  ExactDedupeParams,
+  DuplicatesRequest,
   FileNode,
   JournalEntry,
   KeepPolicy,
+  MediaCapabilities,
   RemediationOutcome,
   RemediationPlan,
   RemediationRequest,
@@ -173,10 +174,27 @@ export async function fetchBloat(snapshotId?: string): Promise<BloatResponse> {
   return res.json();
 }
 
-export async function findDuplicates(params: ExactDedupeParams = {}): Promise<DuplicateReport> {
+export async function findDuplicates(params: DuplicatesRequest = {}): Promise<DuplicateReport> {
   const res = await postJSON('/api/duplicates', params);
   if (!res.ok) throw await errorFrom(res, 'Duplicate scan failed');
   return res.json();
+}
+
+export async function fetchMediaCapabilities(): Promise<MediaCapabilities> {
+  const res = await api('/api/media/capabilities');
+  if (!res.ok) throw await errorFrom(res, 'Failed to load media capabilities');
+  return res.json();
+}
+
+export function getMediaImageUrl(path: string, maxDim?: number): string {
+  const params = new URLSearchParams({ path });
+  if (maxDim !== undefined) params.set('max_dim', String(maxDim));
+  return `/api/media/image?${params.toString()}`;
+}
+
+export function getMediaVideoUrl(path: string): string {
+  const params = new URLSearchParams({ path });
+  return `/api/media/video?${params.toString()}`;
 }
 
 export function subscribeDedupeEvents(onProgress: (p: DedupeProgress) => void): () => void {
