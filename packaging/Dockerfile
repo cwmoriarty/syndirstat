@@ -17,7 +17,7 @@ RUN cargo build --release --locked -p syndirstatd -p syndirstat-tui
 
 # Stage 3: Minimal runtime image
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg \
     && mkdir -p /data/index /volume1
 COPY --from=rust-builder /src/target/release/syndirstatd /usr/local/bin/syndirstatd
 COPY --from=rust-builder /src/target/release/syndirstat-tui /usr/local/bin/syndirstat-tui

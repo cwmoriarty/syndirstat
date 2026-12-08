@@ -2,15 +2,15 @@
   "packages": [
     {
       "package": "syn-dirstat",
-      "version": "2.0.0-0001",
+      "version": "3.0.0-0001",
       "dname": "SynDirStat",
       "name": "SynDirStat",
-      "desc": "Storage visualizer and Btrfs duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds duplicate files and folders with LBA-sorted reads, and reclaims space via Btrfs reflink or #recycle.",
-      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-2.0.0.spk",
-      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v2.0.0/syn-dirstat-all-2.0.0.spk",
-      "md5": "c67a32b5524fc22f72a008de830897d2",
-      "sha256": "8cc46c5bcf962cb8e70bcfe563f24e09e8d859552648ff6bdd10701cb3b54805",
-      "size": 6830080,
+      "desc": "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image/Video duplicates with LBA-sorted reads, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
+      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.0.0.spk",
+      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v3.0.0/syn-dirstat-all-3.0.0.spk",
+      "md5": "44e7c002728ee73410589270fd9bb629",
+      "sha256": "836c36036db6b929de6e9481e90a113886c15b4fcbd0d64e450735e9bea8305d",
+      "size": 28252160,
       "icon": "https://cpan.zip/packages/syndirstat/icon_256.png",
       "thumbnail": [
         "https://cpan.zip/packages/syndirstat/icon_72.png",
@@ -33,7 +33,7 @@
       "maintainer_url": "https://github.com/cwmoriarty",
       "distributor": "cwmoriarty",
       "distributor_url": "https://cpan.zip/",
-      "changelog": "2.0.0-0001: Rebuilt on a static Rust workspace (< 150 MB RSS) with rotational LBA anti-thrash scheduling, DSM Bloat Radar, whole-folder duplicate rollup, Keep-Rule ranking, and Btrfs reflink / #recycle remediation.",
+      "changelog": "3.0.0-0001: Added multi-tier deduplication (Archive X-Ray, perceptual Image similarity with Diff Loupe, perceptual Video similarity with Dual Video Reviewer), interactive syndirstat-tui SSH TUI, and bundled static LGPLv2.1 ffmpeg.",
       "arch": [
         "noarch",
         "all",

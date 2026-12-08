@@ -498,11 +498,51 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let srv = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
+                let mut req_buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req_buf[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && req_buf.len() >= end + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Err(err) = sock
                     .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                    .await;
+                    .await
+                    && !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    )
+                {
+                    panic!("unexpected mock server write error: {err}");
+                }
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
             });
             let url = format!("http://{addr}/hook#frag");
             send_test(&url).await.unwrap();
