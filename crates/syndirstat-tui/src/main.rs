@@ -1,20 +1,20 @@
+mod tui;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use syndirstat_core::dedupe::find_exact_duplicates;
-use syndirstat_core::models::{
-    DuplicateReport, ExactDedupeParams, HashAlgo, ScanOptions, ScanSnapshot,
-};
+use syndirstat_core::models::{DedupeMode, DuplicateReport, HashAlgo, ScanOptions, ScanSnapshot};
 use syndirstat_core::platform::RealPlatform;
 use syndirstat_core::remediate::{
-    KeepPolicy, RemediationAction, RemediationOp, RemediationOutcome, RemediationPlan,
-    RemediationRequest, apply_keep_policy, execute_remediation, plan_remediation,
+    RemediationAction, RemediationOp, RemediationOutcome, RemediationPlan, RemediationRequest,
+    execute_remediation, plan_remediation,
 };
 use syndirstat_core::scanner::Scanner;
+
+use crate::tui::{dedupe_mode_label, format_bytes, run_dedupe_for_mode, run_tui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliHashAlgo {
@@ -29,6 +29,25 @@ impl From<CliHashAlgo> for HashAlgo {
             CliHashAlgo::Blake3 => HashAlgo::Blake3,
             CliHashAlgo::Xxh3 => HashAlgo::Xxh3,
             CliHashAlgo::Sha256 => HashAlgo::Sha256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliDedupeMode {
+    Exact,
+    Image,
+    Video,
+    Archive,
+}
+
+impl From<CliDedupeMode> for DedupeMode {
+    fn from(value: CliDedupeMode) -> Self {
+        match value {
+            CliDedupeMode::Exact => DedupeMode::Exact,
+            CliDedupeMode::Image => DedupeMode::Image,
+            CliDedupeMode::Video => DedupeMode::Video,
+            CliDedupeMode::Archive => DedupeMode::Archive,
         }
     }
 }
@@ -54,7 +73,7 @@ impl From<CliRemediationAction> for RemediationAction {
 #[command(
     name = "syndirstat-tui",
     version,
-    about = "SynDirStat CLI & diagnostic engine (dry-run by default)"
+    about = "SynDirStat CLI, interactive SSH TUI & diagnostic engine (dry-run by default)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -71,14 +90,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Detect exact file and folder duplicates (dry-run by default)
+    /// Detect duplicates across exact, image, video, or archive tiers (dry-run by default)
     Dedupe {
         /// Directory path to scan and deduplicate
         path: PathBuf,
-        /// Minimum file size in bytes to consider
-        #[arg(long, default_value_t = 65_536)]
-        min_size: u64,
-        /// Content hash algorithm
+        /// Deduplication tier mode
+        #[arg(long, value_enum, default_value_t = CliDedupeMode::Exact)]
+        mode: CliDedupeMode,
+        /// Minimum file size in bytes (defaults to 65536 for exact/archive, 0 for image/video)
+        #[arg(long)]
+        min_size: Option<u64>,
+        /// Content hash algorithm (for exact mode)
         #[arg(long, value_enum, default_value_t = CliHashAlgo::Blake3)]
         algo: CliHashAlgo,
         /// Optional remediation action (dry-run unless --execute is passed)
@@ -90,6 +112,17 @@ enum Commands {
         /// Emit JSON output
         #[arg(long)]
         json: bool,
+    },
+    /// Launch the interactive Ratatui SSH TUI for a directory
+    Tui {
+        /// Directory path to inspect
+        path: PathBuf,
+        /// Initial deduplication tier in the Duplicates tab
+        #[arg(long, value_enum, default_value_t = CliDedupeMode::Exact)]
+        mode: CliDedupeMode,
+        /// Optional path to SQLite cache directory or database file
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
 }
 
@@ -105,15 +138,24 @@ struct DedupeCliJson {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run_cli(cli) {
-        Ok(output) => {
-            println!("{output}");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
+    match cli.command {
+        Commands::Tui { path, mode, db } => match run_tui(path, mode.into(), db) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => match run_cli(cli) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -122,12 +164,25 @@ fn run_cli(cli: Cli) -> Result<String, String> {
         Commands::Scan { path, json } => run_scan(path, json),
         Commands::Dedupe {
             path,
+            mode,
             min_size,
             algo,
             remediate,
             execute,
             json,
-        } => run_dedupe(path, min_size, algo.into(), remediate, execute, json),
+        } => run_dedupe(
+            path,
+            mode.into(),
+            min_size,
+            algo.into(),
+            remediate,
+            execute,
+            json,
+        ),
+        Commands::Tui { path, mode, db } => {
+            run_tui(path, mode.into(), db)?;
+            Ok(String::new())
+        }
     }
 }
 
@@ -146,7 +201,8 @@ fn run_scan(path: PathBuf, json: bool) -> Result<String, String> {
 
 fn run_dedupe(
     path: PathBuf,
-    min_size: u64,
+    mode: DedupeMode,
+    min_size: Option<u64>,
     hash_algo: HashAlgo,
     remediate: Option<CliRemediationAction>,
     execute: bool,
@@ -161,15 +217,7 @@ fn run_dedupe(
         .scan_path(&path, ScanOptions::default())
         .map_err(|e| e.to_string())?;
 
-    let params = ExactDedupeParams {
-        min_size,
-        hash_algo,
-        ..ExactDedupeParams::default()
-    };
-    let cancel = AtomicBool::new(false);
-    let mut report =
-        find_exact_duplicates(&cancel, &snapshot, &params, None, &RealPlatform, |_| {})?;
-    apply_keep_policy(&mut report, &KeepPolicy::default());
+    let report = run_dedupe_for_mode(&snapshot, mode, min_size, hash_algo, None, &RealPlatform)?;
 
     let dry_run = !execute;
     let (plan, outcome) = if let Some(action) = remediate {
@@ -221,7 +269,12 @@ fn build_operations(report: &DuplicateReport) -> Vec<RemediationOp> {
         let targets: Vec<String> = group
             .items
             .iter()
-            .filter(|item| !item.is_keeper && !item.locked_keeper && item.path != keeper.path)
+            .filter(|item| {
+                !item.is_keeper
+                    && !item.locked_keeper
+                    && !item.virtual_archive_entry
+                    && item.path != keeper.path
+            })
             .map(|item| item.path.clone())
             .collect();
         if !targets.is_empty() {
@@ -275,7 +328,11 @@ fn format_dedupe_summary(
     dry_run: bool,
 ) -> String {
     let mut lines = vec![
-        format!("Duplicate scan: {}", report.root_path),
+        format!(
+            "Duplicate scan [{}]: {}",
+            dedupe_mode_label(report.mode),
+            report.root_path
+        ),
         format!(
             "  Groups:     {} total ({} folder, {} file)",
             report.groups_count, report.folder_groups_count, report.file_groups_count
@@ -294,6 +351,10 @@ fn format_dedupe_summary(
             report.hash_algo.as_str()
         ),
     ];
+
+    for warning in &report.warnings {
+        lines.push(format!("  Warning: {warning}"));
+    }
 
     if let (Some(plan), Some(outcome)) = (plan, outcome) {
         let mode = if dry_run { "DRY-RUN" } else { "EXECUTED" };
@@ -314,20 +375,6 @@ fn format_dedupe_summary(
     lines.join("\n")
 }
 
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut val = bytes as f64;
-    let mut idx = 0usize;
-    while val >= 1024.0 && idx + 1 < UNITS.len() {
-        val /= 1024.0;
-        idx += 1;
-    }
-    format!("{val:.2} {}", UNITS[idx])
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -337,7 +384,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_scan_and_dedupe_flags_with_dry_run_default() {
+    fn parses_scan_dedupe_modes_and_tui_flags() {
         let scan_cli = Cli::try_parse_from(["syndirstat-tui", "scan", "/volume1/media", "--json"])
             .expect("scan parses");
         match scan_cli.command {
@@ -353,6 +400,7 @@ mod tests {
         match default_dedupe.command {
             Commands::Dedupe {
                 path,
+                mode,
                 min_size,
                 algo,
                 remediate,
@@ -360,13 +408,29 @@ mod tests {
                 json,
             } => {
                 assert_eq!(path, PathBuf::from("/volume1/media"));
-                assert_eq!(min_size, 65_536);
+                assert_eq!(mode, CliDedupeMode::Exact);
+                assert_eq!(min_size, None);
                 assert_eq!(algo, CliHashAlgo::Blake3);
                 assert_eq!(remediate, None);
                 assert!(!execute, "dry-run must be the default");
                 assert!(!json);
             }
             _ => panic!("expected dedupe command"),
+        }
+
+        for (flag, expected) in [
+            ("exact", CliDedupeMode::Exact),
+            ("image", CliDedupeMode::Image),
+            ("video", CliDedupeMode::Video),
+            ("archive", CliDedupeMode::Archive),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["syndirstat-tui", "dedupe", "/volume1/media", "--mode", flag])
+                    .expect("dedupe --mode parses");
+            match parsed.command {
+                Commands::Dedupe { mode, .. } => assert_eq!(mode, expected),
+                _ => panic!("expected dedupe command"),
+            }
         }
 
         let remediate_dry = Cli::try_parse_from([
@@ -391,7 +455,7 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(min_size, 1024);
+                assert_eq!(min_size, Some(1024));
                 assert_eq!(algo, CliHashAlgo::Xxh3);
                 assert_eq!(remediate, Some(CliRemediationAction::Reflink));
                 assert!(!execute);
@@ -417,6 +481,25 @@ mod tests {
                 assert!(execute);
             }
             _ => panic!("expected dedupe command"),
+        }
+
+        let tui_cli = Cli::try_parse_from([
+            "syndirstat-tui",
+            "tui",
+            "/volume1/photos",
+            "--mode",
+            "image",
+            "--db",
+            "/var/lib/syndirstat/syndirstat.db",
+        ])
+        .expect("tui command parses");
+        match tui_cli.command {
+            Commands::Tui { path, mode, db } => {
+                assert_eq!(path, PathBuf::from("/volume1/photos"));
+                assert_eq!(mode, CliDedupeMode::Image);
+                assert_eq!(db, Some(PathBuf::from("/var/lib/syndirstat/syndirstat.db")));
+            }
+            _ => panic!("expected tui command"),
         }
     }
 
