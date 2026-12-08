@@ -79,10 +79,14 @@ function ImageMetaBar({ item, roleLabel }: { item: DuplicateItem; roleLabel: str
 export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }) => {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const backdropMouseDownRef = useRef(false);
   const stageGridRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const leftImgRef = useRef<HTMLImageElement | null>(null);
   const rightImgRef = useRef<HTMLImageElement | null>(null);
   const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const zoomRef = useRef<number>(1);
 
   const dragStateRef = useRef<{
     pointerId: number;
@@ -124,20 +128,62 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
     if (group) {
       if (!dialog.open) {
         dialog.showModal();
+        closeBtnRef.current?.focus();
       }
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      dragStateRef.current = null;
+      setIsDragging(false);
+      if (diffCanvasRef.current) {
+        diffCanvasRef.current.width = 0;
+        diffCanvasRef.current.height = 0;
+      }
+      if (dialog.open) {
+        dialog.close();
+      }
     }
   }, [group]);
 
+  // Clear diff canvas on unmount
+  useEffect(() => {
+    return () => {
+      if (diffCanvasRef.current) {
+        diffCanvasRef.current.width = 0;
+        diffCanvasRef.current.height = 0;
+      }
+    };
+  }, []);
+
   // Reset state when switching groups
   useEffect(() => {
+    dragStateRef.current = null;
+    setIsDragging(false);
+    zoomRef.current = 1;
     setSelectedRightPath(candidates[0]?.path ?? '');
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setShowDiff(false);
     setDiffSummary(null);
   }, [group?.id, candidates]);
+
+  const clampPan = (p: { x: number; y: number }, z: number): { x: number; y: number } => {
+    if (z <= 1) return { x: 0, y: 0 };
+    const vp = viewportRef.current;
+    const w = vp?.clientWidth ?? 480;
+    const h = vp?.clientHeight ?? 400;
+    const maxX = Math.max(0, (w * (z - 1)) / 2);
+    const maxY = Math.max(0, (h * (z - 1)) / 2);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, p.x)),
+      y: Math.max(-maxY, Math.min(maxY, p.y)),
+    };
+  };
+
+  const applyZoom = (nextRaw: number) => {
+    const nextZoom = Math.min(8, Math.max(1, Number(nextRaw.toFixed(2))));
+    zoomRef.current = nextZoom;
+    setZoom(nextZoom);
+    setPan((prev) => clampPan(prev, nextZoom));
+  };
 
   // Reset image status when either source changes
   useEffect(() => {
@@ -156,13 +202,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-      setZoom((prev) => {
-        const next = Math.min(8, Math.max(1, Number((prev * factor).toFixed(2))));
-        if (next <= 1) {
-          setPan({ x: 0, y: 0 });
-        }
-        return next;
-      });
+      applyZoom(zoomRef.current * factor);
     };
     container.addEventListener('wheel', onWheel, { passive: false });
     return () => container.removeEventListener('wheel', onWheel);
@@ -170,15 +210,22 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
 
   // Compute amplified false-color pixel difference map onto diffCanvasRef
   useEffect(() => {
-    if (!showDiff || leftStatus !== 'ready' || rightStatus !== 'ready') return;
+    const outCanvas = diffCanvasRef.current;
+    if (!showDiff || leftStatus !== 'ready' || rightStatus !== 'ready') {
+      if (outCanvas) {
+        outCanvas.width = 0;
+        outCanvas.height = 0;
+      }
+      return;
+    }
     const imgA = leftImgRef.current;
     const imgB = rightImgRef.current;
-    const outCanvas = diffCanvasRef.current;
     if (!imgA || !imgB || !outCanvas) return;
     if (!imgA.naturalWidth || !imgA.naturalHeight || !imgB.naturalWidth || !imgB.naturalHeight) return;
 
-    const w = Math.min(1024, Math.max(imgA.naturalWidth, imgB.naturalWidth));
-    const h = Math.min(1024, Math.max(imgA.naturalHeight, imgB.naturalHeight));
+    const scale = Math.min(1, 1024 / Math.max(imgA.naturalWidth, imgA.naturalHeight));
+    const w = Math.max(1, Math.round(imgA.naturalWidth * scale));
+    const h = Math.max(1, Math.round(imgA.naturalHeight * scale));
 
     const offA = document.createElement('canvas');
     offA.width = w;
@@ -191,10 +238,24 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
     const ctxB = offB.getContext('2d');
 
     const outCtx = outCanvas.getContext('2d');
-    if (!ctxA || !ctxB || !outCtx) return;
+    if (!ctxA || !ctxB || !outCtx) {
+      offA.width = 0;
+      offA.height = 0;
+      offB.width = 0;
+      offB.height = 0;
+      return;
+    }
 
     ctxA.drawImage(imgA, 0, 0, w, h);
-    ctxB.drawImage(imgB, 0, 0, w, h);
+
+    // Draw duplicate centered using aspect-preserving contain math so differing aspect ratios aren't stretched
+    const scaleB = Math.min(w / imgB.naturalWidth, h / imgB.naturalHeight);
+    const drawW = imgB.naturalWidth * scaleB;
+    const drawH = imgB.naturalHeight * scaleB;
+    const drawX = (w - drawW) / 2;
+    const drawY = (h - drawH) / 2;
+    ctxB.clearRect(0, 0, w, h);
+    ctxB.drawImage(imgB, drawX, drawY, drawW, drawH);
 
     const dataA = ctxA.getImageData(0, 0, w, h).data;
     const dataB = ctxB.getImageData(0, 0, w, h).data;
@@ -241,21 +302,48 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
     }
 
     outCtx.putImageData(outImg, 0, 0);
+    offA.width = 0;
+    offA.height = 0;
+    offB.width = 0;
+    offB.height = 0;
+
     setDiffSummary({
       changedPct: totalPixels > 0 ? (changedCount / totalPixels) * 100 : 0,
       maxDelta,
     });
+
+    return () => {
+      outCanvas.width = 0;
+      outCanvas.height = 0;
+    };
   }, [showDiff, leftStatus, rightStatus, keeper?.path, rightItem?.path]);
 
   const handleDialogClose = () => {
+    dragStateRef.current = null;
+    setIsDragging(false);
+    if (diffCanvasRef.current) {
+      diffCanvasRef.current.width = 0;
+      diffCanvasRef.current.height = 0;
+    }
     if (dialogRef.current) {
       dialogRef.current.returnValue = '';
     }
     onClose();
   };
 
+  const handleDialogMouseDown = (e: React.MouseEvent<HTMLDialogElement>) => {
+    backdropMouseDownRef.current = e.target === dialogRef.current;
+  };
+
+  const handleDialogClick = (e: React.MouseEvent<HTMLDialogElement>) => {
+    if (backdropMouseDownRef.current && e.target === dialogRef.current) {
+      dialogRef.current?.close();
+    }
+    backdropMouseDownRef.current = false;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || zoomRef.current <= 1) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       pointerId: e.pointerId,
@@ -269,11 +357,16 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = dragStateRef.current;
-    if (!st || st.pointerId !== e.pointerId) return;
-    setPan({
-      x: st.originX + (e.clientX - st.startX),
-      y: st.originY + (e.clientY - st.startY),
-    });
+    if (!st || st.pointerId !== e.pointerId || zoomRef.current <= 1) return;
+    setPan(
+      clampPan(
+        {
+          x: st.originX + (e.clientX - st.startX),
+          y: st.originY + (e.clientY - st.startY),
+        },
+        zoomRef.current,
+      ),
+    );
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -284,14 +377,11 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
   };
 
   const stepZoom = (delta: number) => {
-    setZoom((prev) => {
-      const next = Math.min(8, Math.max(1, Number((prev + delta).toFixed(2))));
-      if (next <= 1) setPan({ x: 0, y: 0 });
-      return next;
-    });
+    applyZoom(zoomRef.current + delta);
   };
 
   const resetView = () => {
+    zoomRef.current = 1;
     setZoom(1);
     setPan({ x: 0, y: 0 });
   };
@@ -307,6 +397,8 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
       aria-labelledby={titleId}
       className="dsm-dialog dsm-dialog-wide"
       onClose={handleDialogClose}
+      onMouseDown={handleDialogMouseDown}
+      onClick={handleDialogClick}
     >
       <div className="dsm-dialog-head">
         <div className="media-dialog-title-wrap">
@@ -355,10 +447,8 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
                 key={z}
                 type="button"
                 className={`seg-btn tabular ${Math.abs(zoom - z) < 0.05 ? 'active' : ''}`}
-                onClick={() => {
-                  setZoom(z);
-                  if (z === 1) setPan({ x: 0, y: 0 });
-                }}
+                aria-pressed={zoom === z}
+                onClick={() => applyZoom(z)}
               >
                 {z}×
               </button>
@@ -396,7 +486,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
           </button>
 
           <form method="dialog">
-            <button type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
+            <button ref={closeBtnRef} type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
               Close
             </button>
           </form>
@@ -412,7 +502,8 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
             {/* Left: Keeper */}
             <section className="media-pane" aria-label="Keeper image">
               <div
-                className={`loupe-viewport ${isDragging ? 'is-dragging' : ''}`}
+                ref={viewportRef}
+                className={`loupe-viewport ${zoom > 1 ? 'is-zoomed' : ''} ${isDragging ? 'is-dragging' : ''}`}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -442,7 +533,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
             {/* Right: Selected duplicate */}
             <section className="media-pane" aria-label="Duplicate image">
               <div
-                className={`loupe-viewport ${isDragging ? 'is-dragging' : ''}`}
+                className={`loupe-viewport ${zoom > 1 ? 'is-zoomed' : ''} ${isDragging ? 'is-dragging' : ''}`}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -473,7 +564,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
             {showDiff && (
               <section className="media-pane" aria-label="Pixel difference map">
                 <div
-                  className={`loupe-viewport ${isDragging ? 'is-dragging' : ''}`}
+                  className={`loupe-viewport ${zoom > 1 ? 'is-zoomed' : ''} ${isDragging ? 'is-dragging' : ''}`}
                   onPointerDown={handlePointerDown}
                   onPointerMove={handlePointerMove}
                   onPointerUp={handlePointerUp}

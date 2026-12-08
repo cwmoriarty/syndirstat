@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-SynDirStat is a self-hosted storage visualizer and Btrfs-aware duplicate detector for Synology DSM 7.2 / 7.3+. It compiles to a statically linked `musl` Rust daemon (`syndirstatd`) embedding the React + TypeScript + D3 Web UI (`web/dist`) and backed by a local SQLite WAL index.
+SynDirStat is a self-hosted storage visualizer and Btrfs-aware duplicate detector for Synology DSM 7.0+. It compiles to a statically linked `musl` Rust daemon (`syndirstatd`) embedding the React + TypeScript + D3 Web UI (`web/dist`) and backed by a local SQLite WAL index.
 
 ```
 +-------------------------------------------------------------------------------+
@@ -21,8 +21,8 @@ SynDirStat is a self-hosted storage visualizer and Btrfs-aware duplicate detecto
 |                              syndirstat-core Library                          |
 |   +--------------------+  +----------------------+  +----------------------+  |
 |   | 56B Arena Scanner  |  | Rotational LBA Sched |  | Btrfs Remediation    |  |
-|   | & DSM Bloat Radar  |  | & Tier 1 Dedupe      |  | (FIDEDUPERange /     |  |
-|   |                    |  | + Folder Rollup      |  |  #recycle / Journal) |  |
+|   | & DSM Bloat Radar  |  | & Multi-Tier Dedupe  |  | (FIDEDUPERange /     |  |
+|   |                    |  | (Exact/Img/Vid/Arch) |  |  #recycle / Journal) |  |
 |   +--------------------+  +----------------------+  +----------------------+  |
 |                 |                           |                     |           |
 |                 v                           v                     v           |
@@ -43,10 +43,11 @@ SynDirStat is a self-hosted storage visualizer and Btrfs-aware duplicate detecto
 3. **Local-Only SQLite WAL Store (`db.rs`, `diff.rs`)**:
    - Startup checks `statfs` and rejects network mounts (`NFS`, `SMB`/`SMB2`, `CIFS`, `webdav`).
    - Compresses/decompresses `tree_gzip` outside the SQLite connection mutex, runs iterative lockstep snapshot diffs (`Top 500` + exact counts), and invalidates `file_hashes` path prefixes via B-tree byte-range bounds.
-4. **Progressive Deduplication & Sidecar-Safe Folder Rollup (`dedupe.rs`)**:
-   - Excludes `/volume*/@*` and `#snapshot` trees from Tier 1 deduplication.
+4. **Multi-Tier Deduplication & Sidecar-Safe Folder Rollup (`dedupe.rs`, `image_dedupe.rs`, `video_dedupe.rs`, `archive.rs`)**:
+   - Excludes `/volume*/@*` and `#snapshot` trees from deduplication.
    - Verifies `fstat(fd)` size and nanosecond `mtime` pre- and post-read so concurrent file mutations are never cached or mis-grouped.
-   - Two-pass folder rollup pre-matches directory structure (ignoring `@eaDir`), hashes `< min_size` sidecars on demand, and collapses directories only when 100% of regular user files match byte-for-byte.
+   - **Exact & Folder Rollup**: Two-pass folder rollup pre-matches directory structure (ignoring `@eaDir`), hashes `< min_size` sidecars on demand, and collapses directories only when 100% of regular user files match byte-for-byte.
+   - **Image, Video & Archive Tiers**: Supports perceptual image matching (`pHash`, `dHash`, `wHash`, Haar wavelet, CNN descriptors), keyframe 3D-DCT + audio chroma video sub-clip matching via bundled static LGPLv2.1 `ffmpeg` (optional `/dev/dri` VA-API/QSV with hardware-capable system/Docker `ffmpeg`), and read-only Archive X-Ray (`.zip`/`.7z`/`.rar` Header CRC X-Ray and `.tar*`/nested Deep Stream).
 5. **True Space Freed & Safe Remediation (`remediate.rs`)**:
    - Queries `FIEMAP_EXTENT_SHARED` to separate apparent logical savings from physical reclaimable blocks.
    - Defaults `dry_run` to `true`, defaults live cleanup to `#recycle` quarantine with collision-free suffixes, supports Btrfs `FIDEDUPERange` (`16 MiB` windows) extent merging, requires explicit confirmation for permanent delete, logs every item to `remediation_journal`, and enforces `>= 1` intact unselected keeper per group.

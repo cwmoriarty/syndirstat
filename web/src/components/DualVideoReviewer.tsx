@@ -118,11 +118,12 @@ function VideoMetaBar({
 export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onClose }) => {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const backdropMouseDownRef = useRef(false);
   const leftVideoRef = useRef<HTMLVideoElement | null>(null);
   const rightVideoRef = useRef<HTMLVideoElement | null>(null);
 
-  const leftAlignedRef = useRef(false);
-  const rightAlignedRef = useRef(false);
+  const initialAlignedRef = useRef(false);
 
   const keeper = useMemo(() => {
     if (!group || group.items.length === 0) return null;
@@ -149,13 +150,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     return candidates.find((c) => c.path === selectedRightPath) ?? candidates[0];
   }, [candidates, selectedRightPath]);
 
-  const offsetSecs = useMemo(() => {
-    if (!group || !keeper || !rightItem) return 0;
-    const raw =
-      rightItem.clip_offset_secs ?? keeper.clip_offset_secs ?? group.clip_offset_secs ?? 0;
-    return Number.isFinite(raw) && raw > 0 ? raw : 0;
-  }, [group, keeper, rightItem]);
-
   const leftDuration = useMemo(
     () => (keeper ? itemDurationSecs(keeper, leftLoadedDur) : 0),
     [keeper, leftLoadedDur],
@@ -164,6 +158,22 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     () => (rightItem ? itemDurationSecs(rightItem, rightLoadedDur) : 0),
     [rightItem, rightLoadedDur],
   );
+
+  const offsetSecs = useMemo(() => {
+    if (!group || !keeper || !rightItem) return 0;
+    const itemOffset = rightItem.clip_offset_secs ?? keeper.clip_offset_secs;
+    let raw = itemOffset ?? 0;
+    if (itemOffset === undefined && group.clip_offset_secs && group.clip_offset_secs > 0) {
+      if (
+        leftDuration > 0 &&
+        rightDuration > 0 &&
+        Math.abs(leftDuration - rightDuration) > Math.max(2, Math.min(leftDuration, rightDuration) * 0.05)
+      ) {
+        raw = group.clip_offset_secs;
+      }
+    }
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }, [group, keeper, rightItem, leftDuration, rightDuration]);
 
   // Offset applies to whichever video is longer so both start at the matching scene.
   const { leftBaseOffset, rightBaseOffset } = useMemo(() => {
@@ -199,6 +209,7 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     if (group) {
       if (!dialog.open) {
         dialog.showModal();
+        closeBtnRef.current?.focus();
       }
     } else {
       cleanupStreams();
@@ -220,15 +231,39 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     setRightLoadedDur(0);
     setLeftError(false);
     setRightError(false);
-    leftAlignedRef.current = false;
-    rightAlignedRef.current = false;
+    initialAlignedRef.current = false;
   }, [keeper?.path, rightItem?.path]);
 
+  // Capture video element refs so cleanup always stops active streams on unmount or source switch
   useEffect(() => {
+    const leftEl = leftVideoRef.current;
+    const rightEl = rightVideoRef.current;
     return () => {
-      cleanupStreams();
+      for (const el of [leftEl, rightEl]) {
+        if (!el) continue;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
     };
-  }, [cleanupStreams]);
+  }, [group, keeper?.path, rightItem?.path]);
+
+  // Wait until both videos have loaded metadata before performing initial alignment seek
+  useEffect(() => {
+    if (initialAlignedRef.current) return;
+    if (leftLoadedDur <= 0 || rightLoadedDur <= 0) return;
+    const left = leftVideoRef.current;
+    const right = rightVideoRef.current;
+    if (!left || !right) return;
+
+    initialAlignedRef.current = true;
+    if (leftBaseOffset > 0 && left.duration > leftBaseOffset) {
+      left.currentTime = leftBaseOffset;
+    }
+    if (rightBaseOffset > 0 && right.duration > rightBaseOffset) {
+      right.currentTime = rightBaseOffset;
+    }
+  }, [leftLoadedDur, rightLoadedDur, leftBaseOffset, rightBaseOffset]);
 
   const seekBothToRelative = useCallback(
     (relTime: number) => {
@@ -299,16 +334,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     if (Number.isFinite(left.duration) && left.duration > 0) {
       setLeftLoadedDur(left.duration);
     }
-    if (!leftAlignedRef.current) {
-      leftAlignedRef.current = true;
-      const targetOffset =
-        offsetSecs > 0 && left.duration >= (rightVideoRef.current?.duration || rightDuration)
-          ? offsetSecs
-          : 0;
-      if (targetOffset > 0 && left.duration > targetOffset) {
-        left.currentTime = targetOffset;
-      }
-    }
   };
 
   const handleRightLoadedMetadata = () => {
@@ -316,14 +341,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     if (!right) return;
     if (Number.isFinite(right.duration) && right.duration > 0) {
       setRightLoadedDur(right.duration);
-    }
-    if (!rightAlignedRef.current) {
-      rightAlignedRef.current = true;
-      const lDur = leftVideoRef.current?.duration || leftDuration;
-      const targetOffset = offsetSecs > 0 && right.duration > lDur ? offsetSecs : 0;
-      if (targetOffset > 0 && right.duration > targetOffset) {
-        right.currentTime = targetOffset;
-      }
     }
   };
 
@@ -339,12 +356,25 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     onClose();
   };
 
+  const handleDialogMouseDown = (e: React.MouseEvent<HTMLDialogElement>) => {
+    backdropMouseDownRef.current = e.target === dialogRef.current;
+  };
+
+  const handleDialogClick = (e: React.MouseEvent<HTMLDialogElement>) => {
+    if (backdropMouseDownRef.current && e.target === dialogRef.current) {
+      dialogRef.current?.close();
+    }
+    backdropMouseDownRef.current = false;
+  };
+
   return (
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
       className="dsm-dialog dsm-dialog-wide"
       onClose={handleDialogClose}
+      onMouseDown={handleDialogMouseDown}
+      onClick={handleDialogClick}
     >
       <div className="dsm-dialog-head">
         <div className="media-dialog-title-wrap">
@@ -383,7 +413,7 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
           )}
 
           <form method="dialog">
-            <button type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
+            <button ref={closeBtnRef} type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
               Close
             </button>
           </form>
@@ -397,7 +427,9 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
             <section className="media-pane" aria-label="Keeper video">
               <div className="video-stage">
                 {leftError ? (
-                  <div className="media-fallback">Unable to stream video</div>
+                  <div className="media-fallback">
+                    Unable to play video in browser. Some containers/codecs (.mkv, .avi, .ts) are not supported by HTML5 video.
+                  </div>
                 ) : (
                   <video
                     ref={leftVideoRef}
@@ -408,8 +440,14 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
                     className="video-player"
                     onLoadedMetadata={handleLeftLoadedMetadata}
                     onTimeUpdate={handleLeftTimeUpdate}
-                    onError={() => setLeftError(true)}
+                    onError={(e) => {
+                      if (!e.currentTarget.getAttribute('src')) return;
+                      setLeftError(true);
+                    }}
                   />
+                )}
+                {!leftError && leftLoadedDur === 0 && (
+                  <span className="media-loading-pill">Loading video…</span>
                 )}
                 <button
                   type="button"
@@ -437,7 +475,9 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
             <section className="media-pane" aria-label="Duplicate video">
               <div className="video-stage">
                 {rightError ? (
-                  <div className="media-fallback">Unable to stream video</div>
+                  <div className="media-fallback">
+                    Unable to play video in browser. Some containers/codecs (.mkv, .avi, .ts) are not supported by HTML5 video.
+                  </div>
                 ) : (
                   <video
                     ref={rightVideoRef}
@@ -447,8 +487,14 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
                     muted={rightMuted}
                     className="video-player"
                     onLoadedMetadata={handleRightLoadedMetadata}
-                    onError={() => setRightError(true)}
+                    onError={(e) => {
+                      if (!e.currentTarget.getAttribute('src')) return;
+                      setRightError(true);
+                    }}
                   />
+                )}
+                {!rightError && rightLoadedDur === 0 && (
+                  <span className="media-loading-pill">Loading video…</span>
                 )}
                 <button
                   type="button"

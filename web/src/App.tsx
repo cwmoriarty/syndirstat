@@ -34,6 +34,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   min_rect_size: 4,
   skip_snapshots: true,
   one_filesystem: true,
+  scan_dsm_internals: false,
+  stale_access_days: 365,
   exclude_patterns: [],
   alerts: {
     webhook_url: '',
@@ -103,9 +105,10 @@ export const App: React.FC = () => {
     return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
   }, []);
 
-  // Global keyboard shortcuts: 1-7 switch tabs, / focuses the current view's filter input
+  // Global keyboard shortcuts: 1-8 switch tabs, / focuses the current view's filter input
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode === 229) return;
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;

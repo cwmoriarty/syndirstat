@@ -98,6 +98,26 @@ const ARCHIVE_MODE_OPTIONS: { value: ArchiveMode; label: string }[] = [
   { value: 'whole_only', label: 'Whole Files Only' },
 ];
 
+const PAGE_SIZE = 100;
+
+const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+});
+
+const DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+});
+
+function parseClampedInt(raw: string, fallback: number, min: number, max: number): number {
+  if (raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
 function parseRoots(raw: string): string[] {
   return raw
     .split(/[\n,]+/)
@@ -168,23 +188,26 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const [vidDurationTolPct, setVidDurationTolPct] = useState<number>(5);
   const [vidCutEnds, setVidCutEnds] = useState<boolean>(true);
   const [vidPartialClips, setVidPartialClips] = useState<boolean>(false);
-  const [vidMinClipRatioPct, setVidMinClipRatioPct] = useState<number>(10);
-  const [vidAudioSimPct, setVidAudioSimPct] = useState<number>(80);
+  const [vidMinClipRatioInput, setVidMinClipRatioInput] = useState<string>('10');
+  const [vidAudioSimInput, setVidAudioSimInput] = useState<string>('80');
   const [vidHwAccel, setVidHwAccel] = useState<HwAccelMode>('auto');
   const [mediaCaps, setMediaCaps] = useState<MediaCapabilities | null>(null);
 
   // Archive mode controls
   const [archMode, setArchMode] = useState<ArchiveMode>('header_crc_xray');
   const [archNestedDepth, setArchNestedDepth] = useState<number>(1);
-  const [archMaxRamMb, setArchMaxRamMb] = useState<number>(256);
+  const [archMaxRamInput, setArchMaxRamInput] = useState<string>('256');
 
   // Keep policy controls
   const [timePref, setTimePref] = useState<TimePref>('oldest');
   const [preferredRootsInput, setPreferredRootsInput] = useState<string>('');
   const [protectedRootsInput, setProtectedRootsInput] = useState<string>('');
 
-  // Results & UI state
-  const [report, setReport] = useState<DuplicateReport | null>(null);
+  // Results & UI state (cached per DedupeMode so switching tabs preserves results & selections)
+  const [reportsByMode, setReportsByMode] = useState<Partial<Record<DedupeMode, DuplicateReport>>>({});
+  const [selectionsByMode, setSelectionsByMode] = useState<
+    Partial<Record<DedupeMode, Record<string, Set<string>>>>
+  >({});
   const [loading, setLoading] = useState(false);
   const [ranking, setRanking] = useState(false);
   const [dedupeProgress, setDedupeProgress] = useState<DedupeProgress | null>(null);
@@ -192,8 +215,47 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const [filterText, setFilterText] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
-  const [selectedTargets, setSelectedTargets] = useState<Record<string, Set<string>>>({});
+
+  const report = reportsByMode[mode] ?? null;
+  const selectedTargets = useMemo(() => selectionsByMode[mode] ?? {}, [selectionsByMode, mode]);
+
+  const setReportForMode = useCallback(
+    (
+      targetMode: DedupeMode,
+      updater: DuplicateReport | null | ((prev: DuplicateReport | null) => DuplicateReport | null),
+    ) => {
+      setReportsByMode((prev) => {
+        const current = prev[targetMode] ?? null;
+        const nextVal = typeof updater === 'function' ? updater(current) : updater;
+        const next = { ...prev };
+        if (nextVal) {
+          next[targetMode] = nextVal;
+        } else {
+          delete next[targetMode];
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const setSelectedTargetsForMode = useCallback(
+    (
+      targetMode: DedupeMode,
+      updater:
+        | Record<string, Set<string>>
+        | ((prev: Record<string, Set<string>>) => Record<string, Set<string>>),
+    ) => {
+      setSelectionsByMode((prev) => {
+        const current = prev[targetMode] ?? {};
+        const nextVal = typeof updater === 'function' ? updater(current) : updater;
+        return { ...prev, [targetMode]: nextVal };
+      });
+    },
+    [],
+  );
 
   // Media compare modals
   const [loupeGroup, setLoupeGroup] = useState<DuplicateGroup | null>(null);
@@ -201,6 +263,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
   // Audit log dialog state
   const auditDialogRef = useRef<HTMLDialogElement | null>(null);
+  const auditCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const auditBackdropDownRef = useRef(false);
   const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
   const [journalLoading, setJournalLoading] = useState(false);
   const [journalError, setJournalError] = useState<string | null>(null);
@@ -233,13 +297,18 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
   // Clear stale results when switching to a different snapshot
   useEffect(() => {
-    setReport(null);
-    setSelectedTargets({});
+    setReportsByMode({});
+    setSelectionsByMode({});
     setError(null);
     setStatusNotice(null);
     setLoupeGroup(null);
     setVideoGroup(null);
+    setVisibleLimit(PAGE_SIZE);
   }, [snapshotId]);
+
+  useEffect(() => {
+    setVisibleLimit(PAGE_SIZE);
+  }, [filterText, mode]);
 
   // Live SSE progress stream
   useEffect(() => {
@@ -250,11 +319,11 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     return () => unsub();
   }, [snapshotId]);
 
+  const isScanning = loading || Boolean(dedupeProgress?.active);
+
   const handleModeChange = (nextMode: DedupeMode) => {
-    if (nextMode === mode || loading) return;
+    if (nextMode === mode || isScanning) return;
     setMode(nextMode);
-    setReport(null);
-    setSelectedTargets({});
     setError(null);
     setStatusNotice(null);
     setLoupeGroup(null);
@@ -262,27 +331,38 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   };
 
   const handleRun = async () => {
+    const scanMode = mode;
+    if (scanMode === 'video' && mediaCaps && !mediaCaps.ffmpeg_available) return;
+
+    const minClipRatioPct = parseClampedInt(vidMinClipRatioInput, 10, 1, 100);
+    const audioSimPct = parseClampedInt(vidAudioSimInput, 80, 50, 100);
+    const maxArchiveRamMb = parseClampedInt(archMaxRamInput, 256, 64, 4096);
+    setVidMinClipRatioInput(String(minClipRatioPct));
+    setVidAudioSimInput(String(audioSimPct));
+    setArchMaxRamInput(String(maxArchiveRamMb));
+
     setLoading(true);
     setError(null);
     setStatusNotice(null);
-    setSelectedTargets({});
+    setSelectedTargetsForMode(scanMode, {});
     setLoupeGroup(null);
     setVideoGroup(null);
+    setVisibleLimit(PAGE_SIZE);
 
     const payload: DuplicatesRequest = {
       snapshot_id: snapshotId,
       scope_path: scopePath || undefined,
-      mode,
+      mode: scanMode,
       keep_policy: currentPolicy(),
     };
 
-    if (mode === 'exact') {
+    if (scanMode === 'exact') {
       payload.min_size = minSizeBytes;
       payload.hash_algo = hashAlgo;
       payload.ignore_eadir = ignoreEadir;
       payload.detect_shared_extents = detectSharedExtents;
       payload.xattr_cache = xattrCache;
-    } else if (mode === 'image') {
+    } else if (scanMode === 'image') {
       payload.image_params = {
         scope_path: scopePath || undefined,
         hash_type: imgHashType,
@@ -291,30 +371,30 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         flag_corrupt_jpeg: flagCorruptJpeg,
         ignore_eadir: ignoreEadir,
       };
-    } else if (mode === 'video') {
+    } else if (scanMode === 'video') {
       payload.video_params = {
         scope_path: scopePath || undefined,
         duration_tolerance_pct: vidDurationTolPct,
         cut_ends: vidCutEnds,
         enable_partial_clips: vidPartialClips,
-        min_clip_ratio_pct: vidMinClipRatioPct,
-        audio_sim_pct: vidAudioSimPct,
+        min_clip_ratio_pct: minClipRatioPct,
+        audio_sim_pct: audioSimPct,
         hwaccel: vidHwAccel,
         ignore_eadir: ignoreEadir,
       };
-    } else if (mode === 'archive') {
+    } else if (scanMode === 'archive') {
       payload.archive_params = {
         scope_path: scopePath || undefined,
         archive_mode: archMode,
         nested_depth: archNestedDepth,
-        max_archive_ram_mb: archMaxRamMb,
+        max_archive_ram_mb: maxArchiveRamMb,
         ignore_eadir: ignoreEadir,
       };
     }
 
     try {
       const res = await findDuplicates(payload);
-      setReport(res);
+      setReportForMode(scanMode, res);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Duplicate scan failed');
     } finally {
@@ -332,11 +412,12 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
   const handleAutoSelect = async () => {
     if (!report) return;
+    const activeMode = mode;
     setRanking(true);
     setError(null);
     try {
       const ranked = await rankDuplicates(currentPolicy());
-      setReport(ranked);
+      setReportForMode(activeMode, ranked);
       const nextSelection: Record<string, Set<string>> = {};
       for (const group of ranked.groups) {
         const targets = new Set<string>();
@@ -351,7 +432,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           nextSelection[group.id] = targets;
         }
       }
-      setSelectedTargets(nextSelection);
+      setSelectedTargetsForMode(activeMode, nextSelection);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to rank duplicates');
     } finally {
@@ -361,7 +442,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
   const toggleTarget = (group: DuplicateGroup, item: DuplicateItem) => {
     if (isItemProtected(item)) return;
-    setSelectedTargets((prev) => {
+    setSelectedTargetsForMode(mode, (prev) => {
       const current = new Set(prev[group.id] || []);
       if (current.has(item.path)) {
         current.delete(item.path);
@@ -382,6 +463,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
   const handleOpenAuditLog = () => {
     auditDialogRef.current?.showModal();
+    auditCloseBtnRef.current?.focus();
     setJournalLoading(true);
     setJournalError(null);
     fetchRemediationJournal(100)
@@ -434,7 +516,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
     if (succeededPaths.size === 0) return;
 
-    setSelectedTargets((prev) => {
+    setSelectedTargetsForMode(mode, (prev) => {
       const next: Record<string, Set<string>> = {};
       for (const [gid, paths] of Object.entries(prev)) {
         const remaining = new Set(Array.from(paths).filter((p) => !succeededPaths.has(p)));
@@ -443,7 +525,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
       return next;
     });
 
-    setReport((prev) => {
+    setReportForMode(mode, (prev) => {
       if (!prev) return prev;
       const nextGroups: DuplicateGroup[] = [];
       for (const group of prev.groups) {
@@ -531,6 +613,11 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     );
   }, [report, filterText]);
 
+  const displayedGroups = useMemo(
+    () => visibleGroups.slice(0, visibleLimit),
+    [visibleGroups, visibleLimit],
+  );
+
   if (!snapshotId) {
     return (
       <div className="empty-state">
@@ -543,7 +630,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     );
   }
 
-  const showProgress = loading || Boolean(dedupeProgress?.active);
+  const videoMissingFfmpeg = mode === 'video' && Boolean(mediaCaps && !mediaCaps.ffmpeg_available);
   const progressTotal = dedupeProgress?.files_total ?? 0;
   const progressDone = dedupeProgress?.files_done ?? 0;
 
@@ -558,7 +645,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               className={`seg-btn ${mode === opt.value ? 'active' : ''}`}
               aria-pressed={mode === opt.value}
               onClick={() => handleModeChange(opt.value)}
-              disabled={loading}
+              disabled={isScanning}
             >
               {opt.label}
             </button>
@@ -573,7 +660,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 type="button"
                 className="chip-remove"
                 onClick={onClearScope}
-                disabled={loading}
+                disabled={isScanning}
                 aria-label="Clear scope path"
               >
                 <X size={12} strokeWidth={1.75} aria-hidden="true" />
@@ -589,7 +676,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               aria-label="Minimum duplicate size"
               value={minSizeBytes}
               onChange={(e) => setMinSizeBytes(Number(e.target.value))}
-              disabled={loading}
+              disabled={isScanning}
             >
               {SIZE_OPTIONS.map((opt) => (
                 <option key={opt.bytes} value={opt.bytes}>
@@ -603,7 +690,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               aria-label="Hash algorithm"
               value={hashAlgo}
               onChange={(e) => setHashAlgo(e.target.value as HashAlgo)}
-              disabled={loading}
+              disabled={isScanning}
             >
               {HASH_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -615,19 +702,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             <label className="dsm-check-label">
               <input
                 type="checkbox"
-                checked={ignoreEadir}
-                onChange={(e) => setIgnoreEadir(e.target.checked)}
-                disabled={loading}
-              />
-              <span>Ignore @eaDir</span>
-            </label>
-
-            <label className="dsm-check-label">
-              <input
-                type="checkbox"
                 checked={detectSharedExtents}
                 onChange={(e) => setDetectSharedExtents(e.target.checked)}
-                disabled={loading}
+                disabled={isScanning}
               />
               <span>Shared extents</span>
             </label>
@@ -637,7 +714,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 type="checkbox"
                 checked={xattrCache}
                 onChange={(e) => setXattrCache(e.target.checked)}
-                disabled={loading}
+                disabled={isScanning}
               />
               <span>xattr cache</span>
             </label>
@@ -653,7 +730,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 aria-label="Image hash algorithm"
                 value={imgHashType}
                 onChange={(e) => setImgHashType(e.target.value as ImageHashType)}
-                disabled={loading}
+                disabled={isScanning}
               >
                 {IMAGE_HASH_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -670,7 +747,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 aria-label="Image hash bit length"
                 value={imgHashBits}
                 onChange={(e) => setImgHashBits(Number(e.target.value))}
-                disabled={loading}
+                disabled={isScanning}
               >
                 <option value={64}>64-bit</option>
                 <option value={256}>256-bit</option>
@@ -687,7 +764,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 step={1}
                 value={imgSimilarityPct}
                 onChange={(e) => setImgSimilarityPct(Number(e.target.value))}
-                disabled={loading}
+                disabled={isScanning}
                 style={{ width: '96px' }}
               />
               <span className="tabular text-secondary" style={{ minWidth: '34px' }}>
@@ -700,7 +777,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 type="checkbox"
                 checked={flagCorruptJpeg}
                 onChange={(e) => setFlagCorruptJpeg(e.target.checked)}
-                disabled={loading}
+                disabled={isScanning}
               />
               <span>Flag corrupt JPEGs</span>
             </label>
@@ -722,7 +799,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 onChange={(e) =>
                   setVidDurationTolPct(Math.min(50, Math.max(0, Number(e.target.value) || 0)))
                 }
-                disabled={loading}
+                disabled={isScanning}
                 style={{ width: '68px' }}
               />
             </label>
@@ -732,7 +809,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 type="checkbox"
                 checked={vidCutEnds}
                 onChange={(e) => setVidCutEnds(e.target.checked)}
-                disabled={loading}
+                disabled={isScanning}
               />
               <span>Trim ends (5%)</span>
             </label>
@@ -742,7 +819,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 type="checkbox"
                 checked={vidPartialClips}
                 onChange={(e) => setVidPartialClips(e.target.checked)}
-                disabled={loading}
+                disabled={isScanning}
               />
               <span>Partial audio clips</span>
             </label>
@@ -758,13 +835,14 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                     min={1}
                     max={100}
                     step={1}
-                    value={vidMinClipRatioPct}
-                    onChange={(e) =>
-                      setVidMinClipRatioPct(
-                        Math.min(100, Math.max(1, Number(e.target.value) || 10)),
+                    value={vidMinClipRatioInput}
+                    onChange={(e) => setVidMinClipRatioInput(e.target.value)}
+                    onBlur={() =>
+                      setVidMinClipRatioInput(
+                        String(parseClampedInt(vidMinClipRatioInput, 10, 1, 100)),
                       )
                     }
-                    disabled={loading}
+                    disabled={isScanning}
                     style={{ width: '68px' }}
                   />
                 </label>
@@ -778,13 +856,12 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                     min={50}
                     max={100}
                     step={1}
-                    value={vidAudioSimPct}
-                    onChange={(e) =>
-                      setVidAudioSimPct(
-                        Math.min(100, Math.max(50, Number(e.target.value) || 80)),
-                      )
+                    value={vidAudioSimInput}
+                    onChange={(e) => setVidAudioSimInput(e.target.value)}
+                    onBlur={() =>
+                      setVidAudioSimInput(String(parseClampedInt(vidAudioSimInput, 80, 50, 100)))
                     }
-                    disabled={loading}
+                    disabled={isScanning}
                     style={{ width: '68px' }}
                   />
                 </label>
@@ -798,7 +875,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 aria-label="Hardware acceleration"
                 value={vidHwAccel}
                 onChange={(e) => setVidHwAccel(e.target.value as HwAccelMode)}
-                disabled={loading}
+                disabled={isScanning}
               >
                 {HWACCEL_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -842,7 +919,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 aria-label="Archive inspection mode"
                 value={archMode}
                 onChange={(e) => setArchMode(e.target.value as ArchiveMode)}
-                disabled={loading}
+                disabled={isScanning}
               >
                 {ARCHIVE_MODE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -859,7 +936,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 aria-label="Nested archive depth"
                 value={archNestedDepth}
                 onChange={(e) => setArchNestedDepth(Number(e.target.value))}
-                disabled={loading}
+                disabled={isScanning}
               >
                 <option value={0}>0</option>
                 <option value={1}>1</option>
@@ -877,24 +954,45 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 min={64}
                 max={4096}
                 step={64}
-                value={archMaxRamMb}
-                onChange={(e) =>
-                  setArchMaxRamMb(Math.min(4096, Math.max(64, Number(e.target.value) || 256)))
+                value={archMaxRamInput}
+                onChange={(e) => setArchMaxRamInput(e.target.value)}
+                onBlur={() =>
+                  setArchMaxRamInput(String(parseClampedInt(archMaxRamInput, 256, 64, 4096)))
                 }
-                disabled={loading}
+                disabled={isScanning}
                 style={{ width: '82px' }}
               />
             </label>
           </>
         )}
 
-        {loading ? (
+        <label className="dsm-check-label">
+          <input
+            type="checkbox"
+            checked={ignoreEadir}
+            onChange={(e) => setIgnoreEadir(e.target.checked)}
+            disabled={isScanning}
+          />
+          <span>Ignore @eaDir</span>
+        </label>
+
+        {isScanning ? (
           <button type="button" className="dsm-btn dsm-btn-danger" onClick={handleStop}>
             <Square size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>Stop</span>
           </button>
         ) : (
-          <button type="button" className="dsm-btn dsm-btn-primary" onClick={handleRun}>
+          <button
+            type="button"
+            className="dsm-btn dsm-btn-primary"
+            onClick={handleRun}
+            disabled={videoMissingFfmpeg}
+            title={
+              videoMissingFfmpeg
+                ? 'ffmpeg is required for video duplicate scanning'
+                : undefined
+            }
+          >
             <Search size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>Scan duplicates</span>
           </button>
@@ -911,7 +1009,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         </button>
       </div>
 
-      {showProgress && (
+      {isScanning && (
         <div className="dedupe-progress-bar" role="status" aria-live="polite">
           <div className="dedupe-progress-meta tabular">
             <span className="live-dot" aria-hidden="true" />
@@ -947,7 +1045,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               aria-label="Keep rule time preference"
               value={timePref}
               onChange={(e) => setTimePref(e.target.value as TimePref)}
-              disabled={ranking || loading}
+              disabled={ranking || isScanning}
             >
               <option value="oldest">Oldest</option>
               <option value="newest">Newest</option>
@@ -962,7 +1060,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               placeholder="/volume1/Archive, /volume1/Master"
               value={preferredRootsInput}
               onChange={(e) => setPreferredRootsInput(e.target.value)}
-              disabled={ranking || loading}
+              disabled={ranking || isScanning}
             />
           </label>
 
@@ -974,7 +1072,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               placeholder="/volume1/Backups"
               value={protectedRootsInput}
               onChange={(e) => setProtectedRootsInput(e.target.value)}
-              disabled={ranking || loading}
+              disabled={ranking || isScanning}
             />
           </label>
 
@@ -982,7 +1080,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             type="button"
             className="dsm-btn"
             onClick={handleAutoSelect}
-            disabled={ranking || loading || report.groups.length === 0}
+            disabled={ranking || isScanning || report.groups.length === 0}
           >
             <Sparkles size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>{ranking ? 'Ranking' : 'Auto-select'}</span>
@@ -1055,7 +1153,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           </div>
         )}
 
-        {!report && !loading && (
+        {!report && !isScanning && (
           <div className="panel-box">
             {mode === 'exact' && (
               <>
@@ -1139,13 +1237,15 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               <div className="panel-box">
                 <p className="text-secondary">
                   {report.groups_count === 0
-                    ? 'No duplicates found for the selected scan settings.'
+                    ? report.files_examined === 0 && (report.warnings?.length ?? 0) > 0
+                      ? 'Scan could not examine files. Review the scan notices above.'
+                      : 'No duplicates found for the selected scan settings.'
                     : 'No duplicate groups match the current filter.'}
                 </p>
               </div>
             ) : (
               <div className="dup-group-list">
-                {visibleGroups.map((group) => {
+                {displayedGroups.map((group) => {
                   const selectedSet = selectedTargets[group.id] || new Set<string>();
                   const unselectedCount = group.items.filter((i) => !selectedSet.has(i.path)).length;
                   const keeper = pickKeeper(group, selectedSet);
@@ -1174,7 +1274,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                           <span className="text-muted">·</span>
                           <span className="tabular text-secondary">{group.items.length} copies</span>
                           <span className="text-muted">·</span>
-                          <span className="tabular text-warn">
+                          <span
+                            className={`tabular ${
+                              group.already_reflinked && group.physical_reclaimable_bytes === 0
+                                ? 'text-positive'
+                                : 'text-warn'
+                            }`}
+                          >
                             {formatBytes(group.physical_reclaimable_bytes)} reclaimable
                           </span>
                           {group.similarity_pct !== undefined && (
@@ -1331,7 +1437,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 className="tabular text-muted"
                                 style={{ fontSize: '12px', flexShrink: 0 }}
                               >
-                                {item.mtime ? new Date(item.mtime * 1000).toLocaleDateString() : '—'}
+                                {item.mtime ? DATE_FORMATTER.format(item.mtime * 1000) : '—'}
                               </span>
 
                               <button
@@ -1355,6 +1461,18 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                     </div>
                   );
                 })}
+                {visibleGroups.length > visibleLimit && (
+                  <div style={{ display: 'flex', justifyContent: 'center', paddingTop: '4px' }}>
+                    <button
+                      type="button"
+                      className="dsm-btn"
+                      onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
+                    >
+                      Show {Math.min(PAGE_SIZE, visibleGroups.length - visibleLimit)} more (
+                      {(visibleGroups.length - visibleLimit).toLocaleString()} remaining)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </>
@@ -1364,20 +1482,33 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
       <RemediationDrawer
         operations={selectedOperations}
         scanRoot={report?.root_path || rootPath || ''}
-        onClearSelection={() => setSelectedTargets({})}
+        onClearSelection={() => setSelectedTargetsForMode(mode, {})}
         onExecuted={handleRemediationExecuted}
       />
 
       <ImageDiffLoupe group={loupeGroup} onClose={() => setLoupeGroup(null)} />
       <DualVideoReviewer group={videoGroup} onClose={() => setVideoGroup(null)} />
 
-      <dialog ref={auditDialogRef} aria-labelledby="audit-log-title" className="dsm-dialog">
+      <dialog
+        ref={auditDialogRef}
+        aria-labelledby="audit-log-title"
+        className="dsm-dialog"
+        onMouseDown={(e) => {
+          auditBackdropDownRef.current = e.target === auditDialogRef.current;
+        }}
+        onClick={(e) => {
+          if (auditBackdropDownRef.current && e.target === auditDialogRef.current) {
+            auditDialogRef.current?.close();
+          }
+          auditBackdropDownRef.current = false;
+        }}
+      >
         <div className="dsm-dialog-head">
           <h1 id="audit-log-title" className="dsm-dialog-title">
             Audit log
           </h1>
           <form method="dialog">
-            <button type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
+            <button ref={auditCloseBtnRef} type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
               Close
             </button>
           </form>
@@ -1410,7 +1541,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                   {journalEntries.map((entry, idx) => (
                     <tr key={entry.id ?? idx}>
                       <td className="tabular text-secondary">
-                        {new Date(entry.created_at).toLocaleString()}
+                        {DATE_TIME_FORMATTER.format(new Date(entry.created_at))}
                       </td>
                       <td>
                         <span className="dsm-badge">

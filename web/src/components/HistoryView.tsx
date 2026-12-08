@@ -189,7 +189,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const activeCount = counts[diffTab];
 
   // SVG Trend Chart Geometry (Total volume or per-folder growth breakdown)
-  const SHARE_COLORS = ['#74c69d', '#4eb5c9', '#d9a441', '#8f7ae6', '#d46b48', '#e85d99'];
+  const SHARE_COLORS = ['var(--accent)', '#4eb5c9', '#d9a441', '#8f7ae6', '#d46b48', '#e85d99'];
 
   const renderTrendChart = () => {
     const pts = trendData.points;
@@ -526,17 +526,19 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                           type="button"
                           className="dsm-btn dsm-btn-sm"
                           onClick={() => handleRunSchedule(s.id)}
+                          aria-label={`Run schedule for ${s.path} now`}
                           title="Run schedule now"
                         >
-                          <Play size={12} strokeWidth={1.75} />
+                          <Play size={12} strokeWidth={1.75} aria-hidden="true" />
                         </button>
                         <button
                           type="button"
                           className="dsm-btn dsm-btn-sm"
                           onClick={() => handleDeleteSchedule(s.id)}
+                          aria-label={`Delete schedule for ${s.path}`}
                           title="Delete schedule"
                         >
-                          <Trash2 size={12} strokeWidth={1.5} />
+                          <Trash2 size={12} strokeWidth={1.5} aria-hidden="true" />
                         </button>
                       </div>
                     </td>
@@ -638,19 +640,49 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </div>
 
           <div className="sub-tabs" role="tablist">
-            <button type="button" className={`tab-btn ${diffTab === 'growing' ? 'active' : ''}`} onClick={() => setDiffTab('growing')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffTab === 'growing'}
+              className={`tab-btn ${diffTab === 'growing' ? 'active' : ''}`}
+              onClick={() => setDiffTab('growing')}
+            >
               Growing dirs ({counts.growing.toLocaleString()})
             </button>
-            <button type="button" className={`tab-btn ${diffTab === 'shrinking' ? 'active' : ''}`} onClick={() => setDiffTab('shrinking')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffTab === 'shrinking'}
+              className={`tab-btn ${diffTab === 'shrinking' ? 'active' : ''}`}
+              onClick={() => setDiffTab('shrinking')}
+            >
               Shrinking dirs ({counts.shrinking.toLocaleString()})
             </button>
-            <button type="button" className={`tab-btn ${diffTab === 'created' ? 'active' : ''}`} onClick={() => setDiffTab('created')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffTab === 'created'}
+              className={`tab-btn ${diffTab === 'created' ? 'active' : ''}`}
+              onClick={() => setDiffTab('created')}
+            >
               Created files ({counts.created.toLocaleString()})
             </button>
-            <button type="button" className={`tab-btn ${diffTab === 'deleted' ? 'active' : ''}`} onClick={() => setDiffTab('deleted')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffTab === 'deleted'}
+              className={`tab-btn ${diffTab === 'deleted' ? 'active' : ''}`}
+              onClick={() => setDiffTab('deleted')}
+            >
               Deleted files ({counts.deleted.toLocaleString()})
             </button>
-            <button type="button" className={`tab-btn ${diffTab === 'modified' ? 'active' : ''}`} onClick={() => setDiffTab('modified')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffTab === 'modified'}
+              className={`tab-btn ${diffTab === 'modified' ? 'active' : ''}`}
+              onClick={() => setDiffTab('modified')}
+            >
               Modified files ({counts.modified.toLocaleString()})
             </button>
           </div>

@@ -23,7 +23,9 @@
   --accent-contrast: #0c1f17;
 
   --semantic-positive: #4cc38a;
+  --semantic-positive-subtle: rgba(76, 195, 138, 0.14);
   --semantic-warn: #e5993e;
+  --semantic-warn-subtle: rgba(229, 153, 62, 0.14);
   --semantic-danger: #e5484d;
   --semantic-danger-subtle: rgba(229, 72, 77, 0.14);
 
@@ -50,7 +52,7 @@
 
   --text-primary: #171717;
   --text-secondary: #525252;
-  --text-muted: #737373;
+  --text-muted: #595960;
 
   --border-hairline: rgba(23, 23, 23, 0.08);
   --border-strong: rgba(23, 23, 23, 0.16);
@@ -60,10 +62,12 @@
   --accent-subtle: rgba(45, 106, 79, 0.11);
   --accent-contrast: #ffffff;
 
-  --semantic-positive: #16a34a;
-  --semantic-warn: #d97706;
-  --semantic-danger: #dc2626;
-  --semantic-danger-subtle: rgba(220, 38, 38, 0.1);
+  --semantic-positive: #15803d;
+  --semantic-positive-subtle: rgba(21, 128, 61, 0.1);
+  --semantic-warn: #b45309;
+  --semantic-warn-subtle: rgba(180, 83, 9, 0.1);
+  --semantic-danger: #b91c1c;
+  --semantic-danger-subtle: rgba(185, 28, 28, 0.1);
 
   --shadow-popup: 0 8px 24px rgba(0, 0, 0, 0.08), 0 0 0 1px var(--border-hairline);
 }
@@ -123,8 +127,9 @@ html, body, #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 48px;
-  padding: 0 16px;
+  flex-wrap: wrap;
+  min-height: 48px;
+  padding: 6px 16px;
   background: var(--bg-deep);
   border-bottom: 1px solid var(--border-hairline);
   gap: 16px;
@@ -151,7 +156,7 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  width: 280px;
+  width: min(280px, 100%);
 }
 
 .vol-cap-label {
@@ -201,6 +206,7 @@ html, body, #root {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .tb-label {
@@ -1610,9 +1616,10 @@ html, body, #root {
 .dup-file-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   min-height: 36px;
-  padding: 4px 16px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--border-hairline);
 }
 
@@ -1621,7 +1628,7 @@ html, body, #root {
 }
 
 .dup-file-path {
-  flex: 1;
+  flex: 1 1 240px;
   min-width: 0;
   font-size: 12px;
   color: var(--text-secondary);
@@ -1836,13 +1843,13 @@ html, body, #root {
 }
 
 .dsm-badge-positive {
-  background: rgba(76, 195, 138, 0.14);
+  background: var(--semantic-positive-subtle);
   border-color: transparent;
   color: var(--semantic-positive);
 }
 
 .dsm-badge-warn {
-  background: rgba(229, 153, 62, 0.14);
+  background: var(--semantic-warn-subtle);
   border-color: transparent;
   color: var(--semantic-warn);
 }
@@ -1926,6 +1933,7 @@ html, body, #root {
 .dup-item-badges {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex-shrink: 0;
 }
@@ -2131,9 +2139,13 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: grab;
+  cursor: default;
   touch-action: none;
   user-select: none;
+}
+
+.loupe-viewport.is-zoomed {
+  cursor: grab;
 }
 
 .loupe-viewport.is-dragging {
@@ -2153,7 +2165,7 @@ dialog::backdrop {
   padding: 16px;
   text-align: center;
   font-size: 12px;
-  color: var(--text-muted);
+  color: #a1a1a6;
 }
 
 .media-loading-pill {
