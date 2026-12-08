@@ -8,9 +8,9 @@
       "desc": "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image/Video duplicates with LBA-sorted reads, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
       "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.0.0.spk",
       "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v3.0.0/syn-dirstat-all-3.0.0.spk",
-      "md5": "44e7c002728ee73410589270fd9bb629",
-      "sha256": "836c36036db6b929de6e9481e90a113886c15b4fcbd0d64e450735e9bea8305d",
-      "size": 28252160,
+      "md5": "1f8c21f3a33f788e365607b07450734e",
+      "sha256": "1c6b27592c0e59e81b191363178abd1aaa8979a10f82ebe1c8b4847e021bca09",
+      "size": 27965440,
       "icon": "https://cpan.zip/packages/syndirstat/icon_256.png",
       "thumbnail": [
         "https://cpan.zip/packages/syndirstat/icon_72.png",
