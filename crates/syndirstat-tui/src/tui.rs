@@ -3,7 +3,8 @@ use std::io::{self, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -187,6 +188,18 @@ pub(crate) fn run_dedupe_for_mode(
     platform: &dyn PlatformOps,
 ) -> Result<DuplicateReport, String> {
     let cancel = AtomicBool::new(false);
+    run_dedupe_for_mode_cancellable(snapshot, mode, min_size, hash_algo, db, platform, &cancel)
+}
+
+pub(crate) fn run_dedupe_for_mode_cancellable(
+    snapshot: &ScanSnapshot,
+    mode: DedupeMode,
+    min_size: Option<u64>,
+    hash_algo: HashAlgo,
+    db: Option<&Database>,
+    platform: &dyn PlatformOps,
+    cancel: &AtomicBool,
+) -> Result<DuplicateReport, String> {
     let mut report = match mode {
         DedupeMode::Exact => {
             let params = ExactDedupeParams {
@@ -194,32 +207,38 @@ pub(crate) fn run_dedupe_for_mode(
                 hash_algo,
                 ..ExactDedupeParams::default()
             };
-            find_exact_duplicates(&cancel, snapshot, &params, db, platform, |_| {})?
+            find_exact_duplicates(cancel, snapshot, &params, db, platform, |_| {})?
         }
         DedupeMode::Image => {
             let params = ImageDedupeParams {
                 min_size: min_size.unwrap_or(0),
                 ..ImageDedupeParams::default()
             };
-            find_image_duplicates(&cancel, snapshot, &params, db, platform, |_| {})?
+            find_image_duplicates(cancel, snapshot, &params, db, platform, |_| {})?
         }
         DedupeMode::Video => {
             let params = VideoDedupeParams {
                 min_size: min_size.unwrap_or(0),
                 ..VideoDedupeParams::default()
             };
-            find_video_duplicates(&cancel, snapshot, &params, db, platform, |_| {})?
+            find_video_duplicates(cancel, snapshot, &params, db, platform, |_| {})?
         }
         DedupeMode::Archive => {
             let params = ArchiveDedupeParams {
                 min_size: min_size.unwrap_or(65_536),
                 ..ArchiveDedupeParams::default()
             };
-            find_archive_duplicates(&cancel, snapshot, &params, db, platform, |_| {})?
+            find_archive_duplicates(cancel, snapshot, &params, db, platform, |_| {})?
         }
     };
     apply_keep_policy(&mut report, &KeepPolicy::default());
     Ok(report)
+}
+
+struct PendingDedupeScan {
+    mode: DedupeMode,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<DuplicateReport, String>>,
 }
 
 /// Interactive TUI application state decoupled from terminal I/O for unit testing.
@@ -233,8 +252,9 @@ pub struct AppState {
     pub dir_stack: Vec<NodeId>,
     pub explorer_entries: Vec<ExplorerEntry>,
     pub explorer_selected: usize,
-    pub explorer_scroll: usize,
+    pub explorer_list_state: ListState,
     pub explorer_sort: ExplorerSort,
+    explorer_page_size: usize,
 
     // Tab 2: Duplicates
     pub active_mode: DedupeMode,
@@ -242,7 +262,9 @@ pub struct AppState {
     pub mode_errors: HashMap<DedupeMode, String>,
     pub selected_targets: HashMap<DedupeMode, HashSet<(usize, usize)>>,
     pub dup_cursor: Option<(usize, usize)>,
-    pub dup_scroll: usize,
+    pub dup_list_state: ListState,
+    dup_page_size: usize,
+    pending_scan: Option<PendingDedupeScan>,
     pub remediation_action: RemediationAction,
     pub preview_plan: Option<RemediationPlan>,
     pub confirm_pending: Option<PendingConfirmation>,
@@ -278,14 +300,17 @@ impl AppState {
             dir_stack,
             explorer_entries: Vec::new(),
             explorer_selected: 0,
-            explorer_scroll: 0,
+            explorer_list_state: ListState::default(),
             explorer_sort: ExplorerSort::Size,
+            explorer_page_size: 10,
             active_mode: initial_mode,
             reports: HashMap::new(),
             mode_errors: HashMap::new(),
             selected_targets: HashMap::new(),
             dup_cursor: None,
-            dup_scroll: 0,
+            dup_list_state: ListState::default(),
+            dup_page_size: 10,
+            pending_scan: None,
             remediation_action: RemediationAction::Recycle,
             preview_plan: None,
             confirm_pending: None,
@@ -346,6 +371,19 @@ impl AppState {
         self.status_message = msg.into();
     }
 
+    #[cfg(test)]
+    pub fn is_scanning(&self) -> bool {
+        self.pending_scan.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn load_mode_sync(&mut self, mode: DedupeMode) {
+        self.active_mode = mode;
+        self.cancel_pending_scan();
+        self.ensure_active_mode_loaded();
+    }
+
+    #[cfg(test)]
     pub fn ensure_active_mode_loaded(&mut self) {
         let mode = self.active_mode;
         if self.reports.contains_key(&mode) || self.mode_errors.contains_key(&mode) {
@@ -382,6 +420,117 @@ impl AppState {
         }
     }
 
+    pub fn start_active_mode_scan(&mut self) {
+        let mode = self.active_mode;
+        if self.reports.contains_key(&mode) || self.mode_errors.contains_key(&mode) {
+            return;
+        }
+        if self.pending_scan.as_ref().is_some_and(|p| p.mode == mode) {
+            return;
+        }
+        self.cancel_pending_scan();
+
+        let snapshot = self.snapshot.clone();
+        let platform = Arc::clone(&self.platform);
+        let db = self.db.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("tui-dedupe-{}", dedupe_mode_label(mode)))
+            .spawn(move || {
+                let res = run_dedupe_for_mode_cancellable(
+                    &snapshot,
+                    mode,
+                    None,
+                    HashAlgo::Blake3,
+                    db.as_deref(),
+                    platform.as_ref(),
+                    &cancel_worker,
+                );
+                let _ = tx.send(res);
+            });
+
+        if let Err(err) = spawn_res {
+            let msg = format!("Failed to spawn duplicate scan thread: {err}");
+            self.mode_errors.insert(mode, msg.clone());
+            self.set_status(StatusTone::Error, msg);
+            return;
+        }
+
+        self.pending_scan = Some(PendingDedupeScan { mode, cancel, rx });
+        self.dup_cursor = None;
+        self.set_status(
+            StatusTone::Info,
+            format!(
+                "Scanning {} mode... (press Esc or q to cancel)",
+                dedupe_mode_label(mode)
+            ),
+        );
+    }
+
+    pub fn cancel_pending_scan(&mut self) -> bool {
+        if let Some(pending) = self.pending_scan.take() {
+            pending.cancel.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn poll_pending_scan(&mut self) -> bool {
+        let Some(ref pending) = self.pending_scan else {
+            return false;
+        };
+        match pending.rx.try_recv() {
+            Ok(Ok(report)) => {
+                let mode = pending.mode;
+                self.pending_scan = None;
+                let groups = report.groups_count;
+                let reclaim = format_bytes(report.physical_reclaimable_bytes);
+                self.reports.insert(mode, report);
+                if self.active_mode == mode {
+                    self.reset_dup_cursor();
+                    *self.dup_list_state.offset_mut() = 0;
+                }
+                self.set_status(
+                    StatusTone::Info,
+                    format!(
+                        "Loaded {} mode: {} groups ({} physical reclaimable).",
+                        dedupe_mode_label(mode),
+                        groups,
+                        reclaim
+                    ),
+                );
+                true
+            }
+            Ok(Err(err)) => {
+                let mode = pending.mode;
+                let was_cancelled = pending.cancel.load(Ordering::Acquire);
+                self.pending_scan = None;
+                if was_cancelled {
+                    self.set_status(StatusTone::Info, "Scan cancelled.");
+                } else {
+                    self.mode_errors.insert(mode, err.clone());
+                    self.dup_cursor = None;
+                    self.set_status(StatusTone::Error, format!("Scan failed: {err}"));
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                let mode = pending.mode;
+                self.pending_scan = None;
+                let msg = "Background scan thread exited unexpectedly".to_string();
+                self.mode_errors.insert(mode, msg.clone());
+                self.dup_cursor = None;
+                self.set_status(StatusTone::Error, format!("Scan failed: {msg}"));
+                true
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -389,6 +538,7 @@ impl AppState {
 
         // Ctrl+C always quits cleanly so terminal is restored.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.cancel_pending_scan();
             self.should_quit = true;
             return;
         }
@@ -409,8 +559,15 @@ impl AppState {
         // Global navigation keys.
         match key.code {
             KeyCode::Char('q') => {
+                self.cancel_pending_scan();
                 self.should_quit = true;
                 return;
+            }
+            KeyCode::Esc => {
+                if self.cancel_pending_scan() {
+                    self.set_status(StatusTone::Info, "Scan cancelled.");
+                    return;
+                }
             }
             KeyCode::Char('?') => {
                 self.show_help = !self.show_help;
@@ -437,7 +594,16 @@ impl AppState {
     fn switch_tab(&mut self, tab: ActiveTab) {
         self.active_tab = tab;
         if tab == ActiveTab::Duplicates {
-            self.ensure_active_mode_loaded();
+            self.start_active_mode_scan();
+        }
+    }
+
+    fn sync_explorer_list_selection(&mut self) {
+        if self.explorer_entries.is_empty() {
+            self.explorer_list_state.select(None);
+        } else {
+            self.explorer_list_state
+                .select(Some(self.explorer_selected));
         }
     }
 
@@ -445,11 +611,38 @@ impl AppState {
         match code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.explorer_selected = self.explorer_selected.saturating_sub(1);
+                self.sync_explorer_list_selection();
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if !self.explorer_entries.is_empty() {
                     self.explorer_selected =
                         (self.explorer_selected + 1).min(self.explorer_entries.len() - 1);
+                    self.sync_explorer_list_selection();
+                }
+            }
+            KeyCode::PageUp => {
+                self.explorer_selected = self
+                    .explorer_selected
+                    .saturating_sub(self.explorer_page_size.max(1));
+                self.sync_explorer_list_selection();
+            }
+            KeyCode::PageDown => {
+                if !self.explorer_entries.is_empty() {
+                    self.explorer_selected = (self.explorer_selected
+                        + self.explorer_page_size.max(1))
+                    .min(self.explorer_entries.len() - 1);
+                    self.sync_explorer_list_selection();
+                }
+            }
+            KeyCode::Home => {
+                self.explorer_selected = 0;
+                *self.explorer_list_state.offset_mut() = 0;
+                self.sync_explorer_list_selection();
+            }
+            KeyCode::End => {
+                if !self.explorer_entries.is_empty() {
+                    self.explorer_selected = self.explorer_entries.len() - 1;
+                    self.sync_explorer_list_selection();
                 }
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
@@ -457,7 +650,7 @@ impl AppState {
                     if entry.is_dir {
                         self.dir_stack.push(entry.node_id);
                         self.explorer_selected = 0;
-                        self.explorer_scroll = 0;
+                        *self.explorer_list_state.offset_mut() = 0;
                         self.rebuild_explorer_entries();
                         self.set_status(
                             StatusTone::Info,
@@ -478,7 +671,8 @@ impl AppState {
                     self.explorer_selected = exited
                         .and_then(|id| self.explorer_entries.iter().position(|e| e.node_id == id))
                         .unwrap_or(0);
-                    self.explorer_scroll = 0;
+                    *self.explorer_list_state.offset_mut() = 0;
+                    self.sync_explorer_list_selection();
                     self.set_status(
                         StatusTone::Info,
                         format!("Directory: {}", self.current_dir_path().display()),
@@ -488,7 +682,7 @@ impl AppState {
             KeyCode::Char('s') => {
                 self.explorer_sort = self.explorer_sort.next();
                 self.explorer_selected = 0;
-                self.explorer_scroll = 0;
+                *self.explorer_list_state.offset_mut() = 0;
                 self.rebuild_explorer_entries();
                 self.set_status(
                     StatusTone::Info,
@@ -510,11 +704,21 @@ impl AppState {
             KeyCode::Char('4') => self.switch_dedupe_mode(DedupeMode::Archive),
             KeyCode::Up | KeyCode::Char('k') => self.move_dup_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_dup_cursor(1),
+            KeyCode::PageUp => self.move_dup_cursor(-(self.dup_page_size.max(1) as isize)),
+            KeyCode::PageDown => self.move_dup_cursor(self.dup_page_size.max(1) as isize),
+            KeyCode::Home => {
+                self.reset_dup_cursor();
+                *self.dup_list_state.offset_mut() = 0;
+            }
+            KeyCode::End => {
+                self.move_dup_cursor(isize::MAX / 2);
+            }
             KeyCode::Char(' ') => self.toggle_current_dup_item(),
             KeyCode::Char('a') => self.auto_select_non_keepers(),
             KeyCode::Char('m') => {
                 self.remediation_action = match self.remediation_action {
                     RemediationAction::Recycle => RemediationAction::Reflink,
+                    RemediationAction::Reflink => RemediationAction::Hardlink,
                     _ => RemediationAction::Recycle,
                 };
                 self.preview_plan = None;
@@ -541,6 +745,12 @@ impl AppState {
             KeyCode::Down | KeyCode::Char('j') if len > 0 => {
                 self.bloat_selected = (self.bloat_selected + 1).min(len - 1);
             }
+            KeyCode::Home => {
+                self.bloat_selected = 0;
+            }
+            KeyCode::End if len > 0 => {
+                self.bloat_selected = len - 1;
+            }
             _ => {}
         }
     }
@@ -549,8 +759,8 @@ impl AppState {
         self.active_mode = mode;
         self.preview_plan = None;
         self.last_outcome = None;
-        self.dup_scroll = 0;
-        self.ensure_active_mode_loaded();
+        *self.dup_list_state.offset_mut() = 0;
+        self.start_active_mode_scan();
         self.reset_dup_cursor();
     }
 
@@ -586,7 +796,7 @@ impl AppState {
         let next_idx = if delta < 0 {
             cur_idx.saturating_sub((-delta) as usize)
         } else {
-            (cur_idx + delta as usize).min(flat.len() - 1)
+            cur_idx.saturating_add(delta as usize).min(flat.len() - 1)
         };
         self.dup_cursor = Some(flat[next_idx]);
     }
@@ -946,6 +1156,7 @@ impl AppState {
         } else {
             self.explorer_selected = self.explorer_selected.min(self.explorer_entries.len() - 1);
         }
+        self.sync_explorer_list_selection();
     }
 }
 
@@ -1045,17 +1256,26 @@ fn bloat_rows(snapshot: &ScanSnapshot) -> Vec<BloatRow> {
     rows
 }
 
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
+    let w = width.max(1) as usize;
+    let total: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
+    u16::try_from(total).unwrap_or(u16::MAX)
+}
+
 /// Renders the current `AppState` into a Ratatui `Frame`.
 pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
-    let help_height = if state.show_help { 5 } else { 2 };
+    let area = frame.area();
+    let footer_lines = build_footer_lines(state);
+    let max_footer = (area.height / 2).max(2);
+    let footer_height = wrapped_line_count(&footer_lines, area.width).clamp(2, max_footer);
     let root_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(help_height),
+            Constraint::Length(footer_height),
         ])
-        .split(frame.area());
+        .split(area);
 
     render_header(frame, root_chunks[0], state);
 
@@ -1065,15 +1285,15 @@ pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
         ActiveTab::BloatRadar => render_bloat_radar(frame, root_chunks[1], state),
     }
 
-    render_footer(frame, root_chunks[2], state);
+    render_footer_lines(frame, root_chunks[2], footer_lines);
 
     if let Some(pending) = &state.confirm_pending {
-        render_confirm_modal(frame, frame.area(), pending);
+        render_confirm_modal(frame, area, pending);
     }
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let titles = ["1 Explorer", "2 Duplicates", "3 DSM Bloat Radar"]
+    let titles = ["Explorer", "Duplicates", "DSM Bloat Radar"]
         .into_iter()
         .map(|t| Line::from(format!(" {t} ")));
     let tabs = Tabs::new(titles)
@@ -1098,16 +1318,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_explorer(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(4),
-            Constraint::Min(4),
-        ])
-        .split(area);
-
-    // Path & summary bar
+    // Path & summary bar (2+ wrapped lines inside borders so nothing clips at 80 cols)
     let cur_path = state.current_dir_path();
     let cur_node = state
         .dir_stack
@@ -1120,20 +1331,48 @@ fn render_explorer(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 state.snapshot.tree.dir_counts(id),
             )
         });
-    let summary_text = match cur_node {
-        Some((node, counts)) => format!(
-            " {}  |  Size: {}  |  Allocated: {}  |  {} files, {} dirs  |  Sort [s]: {}",
-            cur_path.display(),
-            format_bytes(node.size),
-            format_bytes(node.allocated),
-            counts.files,
-            counts.dirs,
-            state.explorer_sort.label()
-        ),
-        None => format!(" {}  |  Empty tree", cur_path.display()),
+    let summary_lines = match cur_node {
+        Some((node, counts)) => vec![
+            Line::from(Span::styled(
+                format!(" {}", cur_path.display()),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    " Size: {} | Alloc: {} | {}f/{}d | Sort [s]: {}",
+                    format_bytes(node.size),
+                    format_bytes(node.allocated),
+                    counts.files,
+                    counts.dirs,
+                    state.explorer_sort.label()
+                ),
+                Style::default().fg(Color::Gray),
+            )),
+        ],
+        None => vec![
+            Line::from(format!(" {}", cur_path.display())),
+            Line::from(Span::styled(
+                " Empty tree",
+                Style::default().fg(Color::Gray),
+            )),
+        ],
     };
-    let path_bar = Paragraph::new(summary_text)
-        .style(Style::default().fg(Color::White))
+    let folder_inner_w = area.width.saturating_sub(2).max(1);
+    let folder_bar_height = (wrapped_line_count(&summary_lines, folder_inner_w) + 2).clamp(4, 6);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(folder_bar_height),
+            Constraint::Length(4),
+            Constraint::Min(4),
+        ])
+        .split(area);
+
+    let path_bar = Paragraph::new(summary_lines)
+        .wrap(Wrap { trim: true })
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -1149,9 +1388,10 @@ fn render_explorer(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(" Entries (Enter/Right: open, Backspace/Left: up, s: sort, b: Bloat Radar) ");
+        .title(" Entries (Enter/→: open, Backspace/←: up, s: sort, b: Bloat) ");
     let inner = list_block.inner(chunks[2]);
     frame.render_widget(list_block, chunks[2]);
+    state.explorer_page_size = usize::from(inner.height.max(1));
 
     if state.explorer_entries.is_empty() {
         let empty = Paragraph::new("  (empty directory)").style(Style::default().fg(Color::Gray));
@@ -1223,14 +1463,15 @@ fn render_explorer(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         })
         .collect();
 
-    let mut list_state = ListState::default();
-    list_state.select(Some(state.explorer_selected));
+    state
+        .explorer_list_state
+        .select(Some(state.explorer_selected));
     let list = List::new(items).highlight_style(
         Style::default()
             .bg(ACCENT_SURFACE)
             .add_modifier(Modifier::BOLD),
     );
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, inner, &mut state.explorer_list_state);
 }
 
 fn render_treemap_strip(frame: &mut Frame<'_>, area: Rect, entries: &[ExplorerEntry]) {
@@ -1331,7 +1572,7 @@ fn render_duplicates(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .active_report()
         .is_some_and(|r| !r.warnings.is_empty());
 
-    let mut constraints = vec![Constraint::Length(3)];
+    let mut constraints = vec![Constraint::Length(4)];
     if has_warnings {
         constraints.push(Constraint::Length(3));
     }
@@ -1391,7 +1632,7 @@ fn render_duplicates(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 )),
             ]),
             Line::from(Span::styled(
-                "Press 'x' to execute with confirmation, or 'm' to switch #recycle / reflink.",
+                "Press 'x' to execute with confirmation, or 'm' to switch #recycle / reflink / hardlink.",
                 Style::default().fg(Color::Gray),
             )),
         ];
@@ -1413,54 +1654,81 @@ fn render_duplicates_toolbar(frame: &mut Frame<'_>, area: Rect, state: &AppState
         (DedupeMode::Archive, "4 Archives"),
     ];
 
-    let mut spans = Vec::new();
-    for (mode, label) in modes {
+    let mut tier_spans = Vec::new();
+    for (idx, (mode, label)) in modes.into_iter().enumerate() {
+        if idx > 0 {
+            tier_spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        }
         if mode == state.active_mode {
-            spans.push(Span::styled(
-                format!(" [{label}] "),
+            tier_spans.push(Span::styled(
+                format!("[{label}]"),
                 Style::default()
                     .fg(ACCENT_INK)
                     .bg(ACCENT)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
-            spans.push(Span::styled(
-                format!("  {label}  "),
+            tier_spans.push(Span::styled(
+                format!(" {label} "),
                 Style::default().fg(Color::Gray),
             ));
         }
-        spans.push(Span::raw(" "));
     }
 
-    if let Some(report) = state.active_report() {
-        spans.push(Span::styled(
+    let stats_line = if let Some(report) = state.active_report() {
+        Line::from(Span::styled(
             format!(
-                "| Groups: {} | Reclaim: {} | Selected: {} | Action [m]: {}",
+                "Groups: {} | Reclaim: {} | Selected: {} | Action [m]: {}",
                 report.groups_count,
                 format_bytes(report.physical_reclaimable_bytes),
                 state.selected_count_for_active_mode(),
                 action_label(state.remediation_action),
             ),
             Style::default().fg(Color::White),
-        ));
-    }
+        ))
+    } else if state
+        .pending_scan
+        .as_ref()
+        .is_some_and(|p| p.mode == state.active_mode)
+    {
+        Line::from(Span::styled(
+            format!(
+                "Scanning {}... | Action [m]: {}",
+                dedupe_mode_label(state.active_mode),
+                action_label(state.remediation_action),
+            ),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else {
+        Line::from(Span::styled(
+            format!(
+                "Groups: - | Reclaim: - | Selected: {} | Action [m]: {}",
+                state.selected_count_for_active_mode(),
+                action_label(state.remediation_action),
+            ),
+            Style::default().fg(Color::Gray),
+        ))
+    };
 
-    let toolbar = Paragraph::new(Line::from(spans)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(" Duplicate Tiers (1-4 switch, Space select, a auto, p preview, x execute) "),
-    );
+    let toolbar = Paragraph::new(vec![Line::from(tier_spans), stats_line])
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(" Duplicate Tiers (1-4 switch, Space select, a auto, p preview, x exec) "),
+        );
     frame.render_widget(toolbar, area);
 }
 
-fn render_duplicates_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_duplicates_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(" Duplicate Groups ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    state.dup_page_size = usize::from(inner.height.max(1));
 
     if let Some(err) = state.mode_errors.get(&state.active_mode) {
         let p = Paragraph::new(format!("Error: {err}"))
@@ -1470,9 +1738,25 @@ fn render_duplicates_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
+    if state
+        .pending_scan
+        .as_ref()
+        .is_some_and(|p| p.mode == state.active_mode)
+    {
+        let p = Paragraph::new(format!(
+            "Scanning... (press Esc or q to cancel) [{} mode]",
+            dedupe_mode_label(state.active_mode)
+        ))
+        .style(Style::default().fg(ACCENT))
+        .wrap(Wrap { trim: true });
+        frame.render_widget(p, inner);
+        return;
+    }
+
     let Some(report) = state.active_report() else {
-        let p =
-            Paragraph::new("Loading duplicate report...").style(Style::default().fg(Color::Gray));
+        let p = Paragraph::new("No duplicate report loaded (press 1-4 to scan).")
+            .style(Style::default().fg(Color::Gray))
+            .wrap(Wrap { trim: true });
         frame.render_widget(p, inner);
         return;
     };
@@ -1530,14 +1814,13 @@ fn render_duplicates_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         })
         .collect();
 
-    let mut list_state = ListState::default();
-    list_state.select(selected_flat_row);
+    state.dup_list_state.select(selected_flat_row);
     let list = List::new(list_items).highlight_style(
         Style::default()
             .bg(ACCENT_SURFACE)
             .add_modifier(Modifier::BOLD),
     );
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, inner, &mut state.dup_list_state);
 }
 
 fn is_group_effective_keeper(
@@ -1814,7 +2097,7 @@ fn render_bloat_radar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(detail, chunks[1]);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn build_footer_lines(state: &AppState) -> Vec<Line<'static>> {
     let status_color = match state.status_tone {
         StatusTone::Info => Color::White,
         StatusTone::Success => ACCENT,
@@ -1828,14 +2111,14 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Style::default().fg(status_color),
         )),
         Line::from(Span::styled(
-            " Tab/Shift+Tab: switch tabs | ↑↓/jk: move | ?: toggle help | q: quit ",
+            " Tab/Shift+Tab: switch tabs | ↑↓/jk/PgUp/PgDn: move | ?: help | q: quit ",
             Style::default().fg(Color::DarkGray),
         )),
     ];
 
     if state.show_help {
         lines.push(Line::from(Span::styled(
-            " Explorer: Enter/→ open dir | Backspace/← parent | s cycle sort | b Bloat Radar ",
+            " Explorer: Enter/→ open dir | Backspace/← parent | s sort | b Bloat Radar ",
             Style::default().fg(ACCENT),
         )));
         lines.push(Line::from(Span::styled(
@@ -1848,19 +2131,18 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         )));
     }
 
-    frame.render_widget(Paragraph::new(lines), area);
+    lines
+}
+
+fn render_footer_lines(frame: &mut Frame<'_>, area: Rect, lines: Vec<Line<'static>>) {
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
 fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, pending: &PendingConfirmation) {
     let width = area.width.min(72);
-    let height = 9u16.min(area.height);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect::new(x, y, width, height);
+    let inner_width = width.saturating_sub(2).max(1);
 
-    frame.render_widget(Clear, popup);
-
-    let text = vec![
+    let mut text = vec![
         Line::from(Span::styled(
             format!(
                 "Execute {} on {} duplicate item(s)?",
@@ -1878,21 +2160,42 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, pending: &PendingConf
             format_bytes(pending.plan.apparent_bytes),
             format_bytes(pending.plan.pinned_bytes),
         )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "[y] Confirm and execute",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("    "),
-            Span::styled(
-                "[n / Esc] Cancel",
+    ];
+
+    if !pending.plan.warnings.is_empty() {
+        text.push(Line::from(""));
+        for warning in &pending.plan.warnings {
+            text.push(Line::from(Span::styled(
+                format!("Warning: {warning}"),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-    ];
+            )));
+        }
+    }
+
+    text.push(Line::from(""));
+    text.push(Line::from(vec![
+        Span::styled(
+            "[y] Confirm and execute",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("    "),
+        Span::styled(
+            "[n / Esc] Cancel",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let content_lines = wrapped_line_count(&text, inner_width);
+    let height = (content_lines + 2).max(9).min(area.height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect::new(x, y, width, height);
+
+    frame.render_widget(Clear, popup);
 
     let modal = Paragraph::new(text).wrap(Wrap { trim: true }).block(
         Block::default()
@@ -1994,7 +2297,7 @@ pub fn run_tui(
     let mut state = AppState::new(snapshot, initial_mode, platform, db);
     if initial_mode != DedupeMode::Exact {
         state.active_tab = ActiveTab::Duplicates;
-        state.ensure_active_mode_loaded();
+        state.start_active_mode_scan();
     }
 
     install_panic_hook();
@@ -2002,6 +2305,7 @@ pub fn run_tui(
     let mut terminal = TerminalGuard::enter().map_err(|e| format!("terminal init failed: {e}"))?;
 
     let res = run_event_loop(&mut terminal, &mut state);
+    state.cancel_pending_scan();
     let _ = terminal.show_cursor();
     res
 }
@@ -2011,14 +2315,16 @@ fn run_event_loop<B: Backend>(
     state: &mut AppState,
 ) -> Result<(), String> {
     while !state.should_quit {
+        state.poll_pending_scan();
         terminal
             .draw(|frame| render(frame, state))
             .map_err(|e| format!("draw failed: {e}"))?;
 
-        if event::poll(Duration::from_millis(200)).map_err(|e| format!("event poll failed: {e}"))?
+        if event::poll(Duration::from_millis(100)).map_err(|e| format!("event poll failed: {e}"))?
             && let Event::Key(key) = event::read().map_err(|e| format!("event read failed: {e}"))?
         {
             state.handle_key(key);
+            state.poll_pending_scan();
         }
     }
     Ok(())
@@ -2398,27 +2704,33 @@ mod tests {
         // Switch back to Duplicates via Shift+Tab and test tier switching (1, 2, 3, 4)
         state.handle_key(key(KeyCode::BackTab));
         assert_eq!(state.active_tab, ActiveTab::Duplicates);
+        state.load_mode_sync(DedupeMode::Exact);
         assert!(state.reports.contains_key(&DedupeMode::Exact));
 
         state.handle_key(key(KeyCode::Char('2')));
         assert_eq!(state.active_mode, DedupeMode::Image);
+        state.load_mode_sync(DedupeMode::Image);
         assert!(state.reports.contains_key(&DedupeMode::Image));
 
         state.handle_key(key(KeyCode::Char('3')));
         assert_eq!(state.active_mode, DedupeMode::Video);
+        state.load_mode_sync(DedupeMode::Video);
         assert!(state.reports.contains_key(&DedupeMode::Video));
 
         state.handle_key(key(KeyCode::Char('4')));
         assert_eq!(state.active_mode, DedupeMode::Archive);
+        state.load_mode_sync(DedupeMode::Archive);
         assert!(state.reports.contains_key(&DedupeMode::Archive));
 
         state.handle_key(key(KeyCode::Char('1')));
         assert_eq!(state.active_mode, DedupeMode::Exact);
 
-        // Cycle remediation action via 'm'
+        // Cycle remediation action via 'm': Recycle -> Reflink -> Hardlink -> Recycle
         assert_eq!(state.remediation_action, RemediationAction::Recycle);
         state.handle_key(key(KeyCode::Char('m')));
         assert_eq!(state.remediation_action, RemediationAction::Reflink);
+        state.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(state.remediation_action, RemediationAction::Hardlink);
         state.handle_key(key(KeyCode::Char('m')));
         assert_eq!(state.remediation_action, RemediationAction::Recycle);
 
@@ -2461,5 +2773,176 @@ mod tests {
         let screen = buffer_text(&terminal);
         assert!(screen.contains("Confirm Remediation"));
         assert!(screen.contains("[y] Confirm and execute"));
+    }
+
+    #[test]
+    fn renders_80x24_without_clipping_and_displays_modal_warnings() {
+        let tmp = TempDir::new().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let keep = dir_a.join("keep.bin");
+        let dup = dir_b.join("dup.bin");
+        fs::write(&keep, vec![5u8; 512]).unwrap();
+        fs::write(&dup, vec![5u8; 512]).unwrap();
+
+        let snap = scan_temp_dir(&tmp);
+        let mut state = AppState::new(snap, DedupeMode::Exact, Arc::new(RealPlatform), None);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Tab titles must not contain misleading 1/2/3 numbers.
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        let screen_explorer = buffer_text(&terminal);
+        assert!(screen_explorer.contains("Explorer"));
+        assert!(screen_explorer.contains("Duplicates"));
+        assert!(screen_explorer.contains("DSM Bloat Radar"));
+        assert!(!screen_explorer.contains("1 Explorer"));
+        assert!(!screen_explorer.contains("2 Duplicates"));
+        assert!(!screen_explorer.contains("3 DSM Bloat Radar"));
+        assert!(screen_explorer.contains("Sort [s]: Size"));
+
+        // Help footer wraps cleanly at 80x24 without clipping.
+        state.handle_key(key(KeyCode::Char('?')));
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        let screen_help = buffer_text(&terminal);
+        assert!(screen_help.contains("Space select"));
+        assert!(screen_help.contains("execution prompts [y/n]"));
+
+        // Duplicates 2-row toolbar shows both tier tabs and stats/action at 80x24.
+        state.set_report(
+            DedupeMode::Exact,
+            DuplicateReport {
+                root_path: tmp.path().to_string_lossy().into_owned(),
+                groups_count: 1,
+                physical_reclaimable_bytes: 512,
+                groups: vec![DuplicateGroup {
+                    id: "g1".into(),
+                    size: 512,
+                    reclaimable_bytes: 512,
+                    physical_reclaimable_bytes: 512,
+                    items: vec![
+                        DuplicateItem {
+                            path: keep.to_string_lossy().into_owned(),
+                            name: "keep.bin".into(),
+                            size: 512,
+                            is_keeper: true,
+                            ..Default::default()
+                        },
+                        DuplicateItem {
+                            path: dup.to_string_lossy().into_owned(),
+                            name: "dup.bin".into(),
+                            size: 512,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        state.active_tab = ActiveTab::Duplicates;
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        let screen_dup = buffer_text(&terminal);
+        assert!(screen_dup.contains("[1 Exact]"));
+        assert!(screen_dup.contains("4 Archives"));
+        assert!(screen_dup.contains("Groups: 1"));
+        assert!(screen_dup.contains("Action [m]: #recycle"));
+
+        // Confirm modal renders pending.plan.warnings.
+        state.confirm_pending = Some(PendingConfirmation {
+            request: RemediationRequest {
+                action: RemediationAction::Delete,
+                dry_run: false,
+                confirm_permanent: false,
+                create_recycle_if_missing: false,
+                scan_root: tmp.path().to_string_lossy().into_owned(),
+                operations: Vec::new(),
+            },
+            plan: RemediationPlan {
+                action: RemediationAction::Delete,
+                apparent_bytes: 512,
+                physical_freed_bytes: 512,
+                pinned_bytes: 0,
+                eligible_count: 1,
+                warnings: vec!["Permanent delete cannot be undone.".to_string()],
+                items: Vec::new(),
+            },
+        });
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        let screen_modal = buffer_text(&terminal);
+        assert!(screen_modal.contains("Warning: Permanent delete cannot be undone."));
+    }
+
+    #[test]
+    fn list_state_scroll_offset_persists_with_page_home_end_keys() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..25 {
+            fs::write(tmp.path().join(format!("file_{i:02}.bin")), vec![1u8; 64]).unwrap();
+        }
+        let snap = scan_temp_dir(&tmp);
+        let mut state = AppState::new(snap, DedupeMode::Exact, Arc::new(RealPlatform), None);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        assert_eq!(state.explorer_list_state.offset(), 0);
+
+        state.handle_key(key(KeyCode::End));
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        assert_eq!(state.explorer_selected, 24);
+        assert!(state.explorer_list_state.offset() > 0);
+
+        state.handle_key(key(KeyCode::PageUp));
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        assert!(state.explorer_selected < 24);
+
+        state.handle_key(key(KeyCode::Home));
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        assert_eq!(state.explorer_selected, 0);
+        assert_eq!(state.explorer_list_state.offset(), 0);
+
+        state.handle_key(key(KeyCode::PageDown));
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+        assert!(state.explorer_selected > 0);
+    }
+
+    #[test]
+    fn background_duplicate_scan_renders_live_status_and_cancels_on_esc() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.bin"), vec![1u8; 128]).unwrap();
+        fs::write(tmp.path().join("b.bin"), vec![1u8; 128]).unwrap();
+        let snap = scan_temp_dir(&tmp);
+        let mut state = AppState::new(snap, DedupeMode::Exact, Arc::new(RealPlatform), None);
+
+        // Switching to Duplicates starts non-blocking background scan.
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.active_tab, ActiveTab::Duplicates);
+
+        // If still scanning before worker finishes, verify live prompt and Esc cancellation.
+        if state.is_scanning() {
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &mut state)).unwrap();
+            let screen = buffer_text(&terminal);
+            assert!(screen.contains("Scanning... (press Esc or q to cancel)"));
+
+            state.handle_key(key(KeyCode::Esc));
+            assert!(!state.is_scanning());
+            assert_eq!(state.status_message(), "Scan cancelled.");
+        }
+
+        // Trigger mode 1 again and poll until completion.
+        state.handle_key(key(KeyCode::Char('1')));
+        for _ in 0..200 {
+            if state.poll_pending_scan() || !state.is_scanning() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.is_scanning());
+        assert!(state.reports.contains_key(&DedupeMode::Exact));
     }
 }

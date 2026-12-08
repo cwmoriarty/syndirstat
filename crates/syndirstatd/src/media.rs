@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io::{Read as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -22,6 +23,35 @@ const DEFAULT_IMAGE_MAX_DIM: u32 = 1024;
 const MIN_IMAGE_MAX_DIM: u32 = 64;
 const MAX_IMAGE_MAX_DIM: u32 = 2048;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const MEDIA_ROOTS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+pub struct AllowedMediaRootsCache {
+    dirty: bool,
+    built_at: Option<Instant>,
+    canonical_roots: Vec<PathBuf>,
+    lexical_roots: Vec<PathBuf>,
+}
+
+impl Default for AllowedMediaRootsCache {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            built_at: None,
+            canonical_roots: Vec::new(),
+            lexical_roots: Vec::new(),
+        }
+    }
+}
+
+pub fn invalidate_allowed_media_roots(state: &AppState) {
+    invalidate_allowed_media_roots_cache(&state.allowed_media_roots);
+}
+
+pub fn invalidate_allowed_media_roots_cache(cache: &std::sync::RwLock<AllowedMediaRootsCache>) {
+    let mut guard = cache.write().expect("allowed_media_roots RwLock poisoned");
+    guard.dirty = true;
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -61,6 +91,24 @@ pub async fn handle_media_image(
         .max_dim
         .unwrap_or(DEFAULT_IMAGE_MAX_DIM)
         .clamp(MIN_IMAGE_MAX_DIM, MAX_IMAGE_MAX_DIM);
+
+    let _decode_permit = if !raw_requested {
+        Some(
+            state
+                .image_decode_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        )
+    } else {
+        None
+    };
+    let _decode_permit = match _decode_permit {
+        Some(Ok(p)) => Some(p),
+        Some(Err(resp)) => return resp,
+        None => None,
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let canon = resolve_confined_media_path(&state, &raw_path)?;
@@ -111,7 +159,10 @@ pub async fn handle_media_image(
 
         match render_oriented_image_preview(&raw_bytes, &canon, max_dim) {
             Ok((encoded, mime)) => Ok((encoded, mime)),
-            Err(_) => Ok((raw_bytes, raw_mime)),
+            Err(err) => Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Unable to decode image preview: {err}"),
+            )),
         }
     })
     .await;
@@ -338,6 +389,33 @@ pub(crate) fn parse_byte_range(header_val: &str, total: u64) -> Result<(u64, u64
     Ok((start, end.min(total - 1)))
 }
 
+fn get_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    {
+        let guard = state
+            .allowed_media_roots
+            .read()
+            .expect("allowed_media_roots RwLock poisoned");
+        if !guard.dirty
+            && guard
+                .built_at
+                .is_some_and(|t| t.elapsed() < MEDIA_ROOTS_CACHE_TTL)
+        {
+            return (guard.canonical_roots.clone(), guard.lexical_roots.clone());
+        }
+    }
+
+    let (canonical_roots, lexical_roots) = collect_allowed_roots(state);
+    let mut guard = state
+        .allowed_media_roots
+        .write()
+        .expect("allowed_media_roots RwLock poisoned");
+    guard.canonical_roots = canonical_roots.clone();
+    guard.lexical_roots = lexical_roots.clone();
+    guard.dirty = false;
+    guard.built_at = Some(Instant::now());
+    (canonical_roots, lexical_roots)
+}
+
 fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut raw_roots = Vec::<PathBuf>::new();
 
@@ -385,18 +463,33 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
         }
     }
 
-    for i in 1..=32 {
-        let p = PathBuf::from(format!("/volume{i}"));
-        if p.is_dir() {
-            raw_roots.push(p);
+    if state.base_scan_roots.is_empty() {
+        for i in 1..=32 {
+            let p = PathBuf::from(format!("/volume{i}"));
+            if p.is_dir() {
+                raw_roots.push(p);
+            }
+        }
+        for i in 1..=8 {
+            let p = PathBuf::from(format!("/volumeUSB{i}"));
+            if p.is_dir() {
+                raw_roots.push(p);
+            }
         }
     }
-    for i in 1..=8 {
-        let p = PathBuf::from(format!("/volumeUSB{i}"));
-        if p.is_dir() {
-            raw_roots.push(p);
-        }
-    }
+
+    let base_canon: Vec<PathBuf> = state
+        .base_scan_roots
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    let base_lex: Vec<PathBuf> = state
+        .base_scan_roots
+        .iter()
+        .filter(|p| p.is_absolute())
+        .map(|p| lexical_clean(p))
+        .collect();
+    let enforce_base_roots = !state.base_scan_roots.is_empty();
 
     let mut canonical_roots = Vec::new();
     let mut lexical_roots = Vec::new();
@@ -408,13 +501,39 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
             continue;
         }
         let lex = lexical_clean(&root);
-        if seen_lex.insert(lex.clone()) {
-            lexical_roots.push(lex);
+        match std::fs::canonicalize(&root) {
+            Ok(canon) => {
+                if enforce_base_roots && !base_canon.iter().any(|b| canon.starts_with(b)) {
+                    continue;
+                }
+                if seen_lex.insert(lex.clone()) {
+                    lexical_roots.push(lex);
+                }
+                if seen_canon.insert(canon.clone()) {
+                    canonical_roots.push(canon);
+                }
+            }
+            Err(_) => {
+                if enforce_base_roots {
+                    continue;
+                }
+                if seen_lex.insert(lex.clone()) {
+                    lexical_roots.push(lex);
+                }
+            }
         }
-        if let Ok(canon) = std::fs::canonicalize(&root)
-            && seen_canon.insert(canon.clone())
-        {
-            canonical_roots.push(canon);
+    }
+
+    if enforce_base_roots {
+        for b in &base_lex {
+            if base_canon.iter().any(|bc| {
+                std::fs::canonicalize(b)
+                    .ok()
+                    .is_some_and(|c| c.starts_with(bc))
+            }) && seen_lex.insert(b.clone())
+            {
+                lexical_roots.push(b.clone());
+            }
         }
     }
 
@@ -469,7 +588,7 @@ fn resolve_confined_media_path(
         ));
     }
 
-    let (canonical_roots, lexical_roots) = collect_allowed_roots(state);
+    let (canonical_roots, lexical_roots) = get_allowed_roots(state);
 
     let canon = match std::fs::canonicalize(raw) {
         Ok(c) => c,
@@ -485,6 +604,47 @@ fn resolve_confined_media_path(
                     "Path is outside allowed scan roots".to_string(),
                 ));
             }
+
+            // Walk existing prefix components to detect symlink escapes or broken symlinks,
+            // preventing a 404 vs 403 existence oracle on outside targets.
+            let mut prefix = PathBuf::new();
+            for comp in raw.components() {
+                prefix.push(comp.as_os_str());
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            match std::fs::canonicalize(&prefix) {
+                                Ok(canon_prefix) => {
+                                    if has_dsm_internal_segment(&canon_prefix)
+                                        || !canonical_roots
+                                            .iter()
+                                            .any(|r| canon_prefix.starts_with(r))
+                                    {
+                                        return Err((
+                                            StatusCode::FORBIDDEN,
+                                            "Path is outside allowed scan roots".to_string(),
+                                        ));
+                                    }
+                                }
+                                Err(_) => {
+                                    return Err((
+                                        StatusCode::FORBIDDEN,
+                                        "Path is outside allowed scan roots".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            format!("Unable to access media file: {err}"),
+                        ));
+                    }
+                }
+            }
+
             if e.kind() == std::io::ErrorKind::NotFound {
                 return Err((StatusCode::NOT_FOUND, "Media file not found".to_string()));
             }
@@ -548,11 +708,13 @@ fn video_mime_for_ext(ext: &str) -> Option<&'static str> {
         "mkv" => Some("video/x-matroska"),
         "webm" => Some("video/webm"),
         "avi" => Some("video/x-msvideo"),
+        "mpg" | "mpeg" => Some("video/mpeg"),
         "ts" | "mts" | "m2ts" => Some("video/mp2t"),
         "wmv" => Some("video/x-ms-wmv"),
         "flv" => Some("video/x-flv"),
         "ogv" => Some("video/ogg"),
         "3gp" => Some("video/3gpp"),
+        "vob" | "divx" | "asf" | "rmvb" => Some("application/octet-stream"),
         _ => None,
     }
 }
@@ -611,5 +773,22 @@ mod tests {
         assert!(!has_dsm_internal_segment(Path::new(
             "/volume1/photos/#recycle/IMG_0001.JPG"
         )));
+    }
+
+    #[test]
+    fn video_mime_covers_all_video_dedupe_extensions() {
+        for ext in [
+            "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm", "mpg", "mpeg", "m2ts", "mts",
+            "ts", "vob", "3gp", "ogv", "divx", "asf", "rmvb",
+        ] {
+            assert!(
+                video_mime_for_ext(ext).is_some(),
+                "missing MIME mapping for video extension .{ext}"
+            );
+        }
+        assert_eq!(video_mime_for_ext("mpg"), Some("video/mpeg"));
+        assert_eq!(video_mime_for_ext("mpeg"), Some("video/mpeg"));
+        assert_eq!(video_mime_for_ext("vob"), Some("application/octet-stream"));
+        assert_eq!(video_mime_for_ext("txt"), None);
     }
 }
