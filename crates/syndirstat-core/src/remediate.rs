@@ -163,7 +163,9 @@ struct RankKey {
     intact: bool,
     is_protected: bool,
     preferred_rank: usize,
+    duration_ms: u64,
     pixel_area: u64,
+    bitrate: u32,
     lossless: bool,
     exif_fields: u16,
     effective_time: i64,
@@ -172,6 +174,13 @@ struct RankKey {
     depth: usize,
     name_len: usize,
     path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaRankKind {
+    None,
+    Image,
+    Video,
 }
 
 /// Applies deterministic `KeepPolicy` ranking across every duplicate group in `report`.
@@ -183,8 +192,14 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
         if group.items.is_empty() {
             continue;
         }
-        let is_media = matches!(group.mode, DedupeMode::Image | DedupeMode::Video)
-            || group.kind == DedupeGroupKind::Image;
+        let media_kind = if group.mode == DedupeMode::Video || group.kind == DedupeGroupKind::Video
+        {
+            MediaRankKind::Video
+        } else if group.mode == DedupeMode::Image || group.kind == DedupeGroupKind::Image {
+            MediaRankKind::Image
+        } else {
+            MediaRankKind::None
+        };
 
         let mut ranked: Vec<(crate::models::DuplicateItem, RankKey)> = group
             .items
@@ -207,15 +222,24 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
                 } else {
                     item.name.clone()
                 };
+                let duration_ms = item.duration_ms.unwrap_or_else(|| {
+                    item.duration_secs
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .map(|s| (s * 1000.0).round() as u64)
+                        .unwrap_or(0)
+                });
                 let pixel_area = u64::from(item.width.unwrap_or(0))
                     .saturating_mul(u64::from(item.height.unwrap_or(0)));
+                let bitrate = item.bitrate.or(item.bitrate_kbps).unwrap_or(0);
                 let key = RankKey {
                     not_corrupt: !item.corrupt,
                     is_recycled,
                     intact,
                     is_protected: is_locked,
                     preferred_rank,
+                    duration_ms,
                     pixel_area,
+                    bitrate,
                     lossless: item.lossless,
                     exif_fields: item.exif_fields,
                     effective_time: item.exif_timestamp.unwrap_or(item.mtime),
@@ -229,7 +253,7 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
             })
             .collect();
 
-        ranked.sort_by(|(_, a), (_, b)| compare_rank_keys(a, b, policy, is_media));
+        ranked.sort_by(|(_, a), (_, b)| compare_rank_keys(a, b, policy, media_kind));
 
         group.items = ranked
             .into_iter()
@@ -246,7 +270,7 @@ fn compare_rank_keys(
     a: &RankKey,
     b: &RankKey,
     policy: &KeepPolicy,
-    is_media: bool,
+    media_kind: MediaRankKind,
 ) -> std::cmp::Ordering {
     let base = b
         .not_corrupt
@@ -256,21 +280,28 @@ fn compare_rank_keys(
         .then_with(|| b.is_protected.cmp(&a.is_protected))
         .then_with(|| a.preferred_rank.cmp(&b.preferred_rank));
 
-    let base = if is_media {
-        let media_time_ord = match policy.time_pref {
-            TimePref::Oldest => a.effective_time.cmp(&b.effective_time),
-            TimePref::Newest => b.effective_time.cmp(&a.effective_time),
-        };
-        base.then_with(|| b.pixel_area.cmp(&a.pixel_area))
-            .then_with(|| b.lossless.cmp(&a.lossless))
-            .then_with(|| b.exif_fields.cmp(&a.exif_fields))
-            .then(media_time_ord)
-    } else {
-        let time_ord = match policy.time_pref {
-            TimePref::Oldest => a.mtime.cmp(&b.mtime),
-            TimePref::Newest => b.mtime.cmp(&a.mtime),
-        };
-        base.then(time_ord)
+    let time_ord = match policy.time_pref {
+        TimePref::Oldest => a.mtime.cmp(&b.mtime),
+        TimePref::Newest => b.mtime.cmp(&a.mtime),
+    };
+
+    let base = match media_kind {
+        MediaRankKind::Video => base
+            .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+            .then_with(|| b.pixel_area.cmp(&a.pixel_area))
+            .then_with(|| b.bitrate.cmp(&a.bitrate))
+            .then(time_ord),
+        MediaRankKind::Image => {
+            let media_time_ord = match policy.time_pref {
+                TimePref::Oldest => a.effective_time.cmp(&b.effective_time),
+                TimePref::Newest => b.effective_time.cmp(&a.effective_time),
+            };
+            base.then_with(|| b.pixel_area.cmp(&a.pixel_area))
+                .then_with(|| b.lossless.cmp(&a.lossless))
+                .then_with(|| b.exif_fields.cmp(&a.exif_fields))
+                .then(media_time_ord)
+        }
+        MediaRankKind::None => base.then(time_ord),
     };
 
     if policy.prefer_clean_paths {
@@ -332,9 +363,10 @@ fn check_item_intact(
         return false;
     }
     match kind {
-        DedupeGroupKind::File | DedupeGroupKind::ArchiveEntry | DedupeGroupKind::Image => {
-            meta.is_file() && meta.len() == expected_size
-        }
+        DedupeGroupKind::File
+        | DedupeGroupKind::ArchiveEntry
+        | DedupeGroupKind::Image
+        | DedupeGroupKind::Video => meta.is_file() && meta.len() == expected_size,
         DedupeGroupKind::Folder => meta.is_dir(),
     }
 }

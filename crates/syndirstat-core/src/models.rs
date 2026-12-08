@@ -692,6 +692,164 @@ impl ImageDedupeParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwAccelMode {
+    #[default]
+    Auto,
+    Vaapi,
+    Qsv,
+    None,
+}
+
+impl HwAccelMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vaapi => "vaapi",
+            Self::Qsv => "qsv",
+            Self::None => "none",
+        }
+    }
+}
+
+fn default_video_duration_tolerance_pct() -> f32 {
+    5.0
+}
+
+fn default_video_min_clip_ratio_pct() -> f32 {
+    10.0
+}
+
+fn default_video_audio_sim_pct() -> f32 {
+    80.0
+}
+
+fn clamp_duration_tolerance_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        default_video_duration_tolerance_pct()
+    } else {
+        pct.clamp(0.0, 50.0)
+    }
+}
+
+fn clamp_min_clip_ratio_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        default_video_min_clip_ratio_pct()
+    } else {
+        pct.clamp(1.0, 100.0)
+    }
+}
+
+fn clamp_audio_sim_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        default_video_audio_sim_pct()
+    } else {
+        pct.clamp(50.0, 100.0)
+    }
+}
+
+fn deserialize_clamped_duration_tolerance<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_duration_tolerance_pct(f32::deserialize(
+        deserializer,
+    )?))
+}
+
+fn deserialize_clamped_min_clip_ratio<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_min_clip_ratio_pct(f32::deserialize(deserializer)?))
+}
+
+fn deserialize_clamped_audio_sim<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_audio_sim_pct(f32::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoDedupeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default)]
+    pub min_size: u64,
+    #[serde(
+        default = "default_video_duration_tolerance_pct",
+        deserialize_with = "deserialize_clamped_duration_tolerance"
+    )]
+    pub duration_tolerance_pct: f32,
+    #[serde(default = "default_true")]
+    pub cut_ends: bool,
+    #[serde(default)]
+    pub enable_partial_clips: bool,
+    #[serde(
+        default = "default_video_min_clip_ratio_pct",
+        deserialize_with = "deserialize_clamped_min_clip_ratio"
+    )]
+    pub min_clip_ratio_pct: f32,
+    #[serde(
+        default = "default_video_audio_sim_pct",
+        deserialize_with = "deserialize_clamped_audio_sim"
+    )]
+    pub audio_sim_pct: f32,
+    #[serde(default)]
+    pub hwaccel: HwAccelMode,
+    #[serde(default = "default_true")]
+    pub ignore_eadir: bool,
+    #[serde(default)]
+    pub include_recycle: bool,
+}
+
+impl Default for VideoDedupeParams {
+    fn default() -> Self {
+        Self {
+            scope_path: None,
+            min_size: 0,
+            duration_tolerance_pct: default_video_duration_tolerance_pct(),
+            cut_ends: true,
+            enable_partial_clips: false,
+            min_clip_ratio_pct: default_video_min_clip_ratio_pct(),
+            audio_sim_pct: default_video_audio_sim_pct(),
+            hwaccel: HwAccelMode::Auto,
+            ignore_eadir: true,
+            include_recycle: false,
+        }
+    }
+}
+
+impl VideoDedupeParams {
+    pub fn effective_duration_tolerance_pct(&self) -> f32 {
+        clamp_duration_tolerance_pct(self.duration_tolerance_pct)
+    }
+
+    pub fn effective_min_clip_ratio_pct(&self) -> f32 {
+        clamp_min_clip_ratio_pct(self.min_clip_ratio_pct)
+    }
+
+    pub fn effective_audio_sim_pct(&self) -> f32 {
+        clamp_audio_sim_pct(self.audio_sim_pct)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaCapabilities {
+    pub ffmpeg_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub hwaccels: Vec<String>,
+    pub vaapi: bool,
+    pub qsv: bool,
+    pub onnx_model_available: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSignatureRow {
     pub path: String,
@@ -722,6 +880,7 @@ pub enum DedupeGroupKind {
     Folder,
     ArchiveEntry,
     Image,
+    Video,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -748,7 +907,11 @@ pub struct DuplicateItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1127,5 +1290,36 @@ mod tests {
         assert_eq!(clamped_low.hash_type, ImageHashType::Cnn);
         assert_eq!(clamped_low.hash_bits, 256);
         assert!((clamped_low.similarity_pct - 85.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn video_dedupe_params_defaults_and_clamping() {
+        let defaults = VideoDedupeParams::default();
+        assert!((defaults.duration_tolerance_pct - 5.0).abs() < f32::EPSILON);
+        assert!(defaults.cut_ends);
+        assert!(!defaults.enable_partial_clips);
+        assert!((defaults.min_clip_ratio_pct - 10.0).abs() < f32::EPSILON);
+        assert!((defaults.audio_sim_pct - 80.0).abs() < f32::EPSILON);
+        assert_eq!(defaults.hwaccel, HwAccelMode::Auto);
+        assert!(defaults.ignore_eadir);
+        assert!(!defaults.include_recycle);
+
+        let high: VideoDedupeParams = serde_json::from_str(
+            r#"{"duration_tolerance_pct":99.0,"min_clip_ratio_pct":150.0,"audio_sim_pct":120.0,"hwaccel":"vaapi"}"#,
+        )
+        .unwrap();
+        assert!((high.duration_tolerance_pct - 50.0).abs() < f32::EPSILON);
+        assert!((high.min_clip_ratio_pct - 100.0).abs() < f32::EPSILON);
+        assert!((high.audio_sim_pct - 100.0).abs() < f32::EPSILON);
+        assert_eq!(high.hwaccel, HwAccelMode::Vaapi);
+
+        let low: VideoDedupeParams = serde_json::from_str(
+            r#"{"duration_tolerance_pct":-5.0,"min_clip_ratio_pct":0.0,"audio_sim_pct":10.0,"hwaccel":"none"}"#,
+        )
+        .unwrap();
+        assert!((low.duration_tolerance_pct - 0.0).abs() < f32::EPSILON);
+        assert!((low.min_clip_ratio_pct - 1.0).abs() < f32::EPSILON);
+        assert!((low.audio_sim_pct - 50.0).abs() < f32::EPSILON);
+        assert_eq!(low.hwaccel, HwAccelMode::None);
     }
 }

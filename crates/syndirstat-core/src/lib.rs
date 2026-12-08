@@ -12,4 +12,5 @@ pub mod remediate;
 pub mod scanner;
 pub mod tree;
 pub mod tree_json;
+pub mod video_dedupe;
 pub mod volumes;
