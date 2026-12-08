@@ -12,7 +12,7 @@ use crate::models::{
     ScanSchedule, ScanSnapshot, ShareSize, SnapshotSummary, VolumeInfo, new_uuid_v4, now_rfc3339,
     now_unix_secs, unix_to_rfc3339,
 };
-pub use crate::models::{CachedHashRow, JournalEntry};
+pub use crate::models::{ArchiveEntryRow, CachedHashRow, JournalEntry};
 use crate::platform::ensure_local_db_dir;
 use crate::tree_json::{read_tree_gzip, write_tree_gzip};
 
@@ -67,6 +67,20 @@ CREATE TABLE IF NOT EXISTS file_hashes (
     digest TEXT NOT NULL,
     PRIMARY KEY (path, algo)
 );
+
+CREATE TABLE IF NOT EXISTS archive_entries (
+    archive_path TEXT NOT NULL,
+    archive_size INTEGER NOT NULL,
+    archive_mtime_sec INTEGER NOT NULL,
+    archive_mtime_nsec INTEGER NOT NULL,
+    entry_path TEXT NOT NULL,
+    uncompressed_size INTEGER NOT NULL,
+    crc32 INTEGER NOT NULL,
+    block_offset INTEGER NOT NULL,
+    depth INTEGER NOT NULL,
+    PRIMARY KEY (archive_path, entry_path)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_entries_path ON archive_entries(archive_path);
 
 CREATE TABLE IF NOT EXISTS remediation_journal (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -692,6 +706,101 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_cached_archive_entries(
+        &self,
+        archive_path: &str,
+        size: u64,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+    ) -> Result<Option<Vec<ArchiveEntryRow>>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT archive_path, archive_size, archive_mtime_sec, archive_mtime_nsec,
+                    entry_path, uncompressed_size, crc32, block_offset, depth
+             FROM archive_entries
+             WHERE archive_path = ?1
+               AND archive_size = ?2
+               AND archive_mtime_sec = ?3
+               AND archive_mtime_nsec = ?4
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    archive_path,
+                    u64_to_i64(size),
+                    mtime_sec,
+                    i64::from(mtime_nsec),
+                ],
+                |row| {
+                    let crc_raw: i64 = row.get(6)?;
+                    let depth_raw: i64 = row.get(8)?;
+                    Ok(ArchiveEntryRow {
+                        archive_path: row.get(0)?,
+                        archive_size: i64_to_u64(row.get(1)?),
+                        archive_mtime_sec: row.get(2)?,
+                        archive_mtime_nsec: i64_to_u64(row.get(3)?).min(u32::MAX as u64) as u32,
+                        entry_path: row.get(4)?,
+                        uncompressed_size: i64_to_u64(row.get(5)?),
+                        crc32: crc_raw.clamp(0, i64::from(u32::MAX)) as u32,
+                        block_offset: i64_to_u64(row.get(7)?),
+                        depth: depth_raw.clamp(0, i64::from(u8::MAX)) as u8,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if rows.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(rows))
+        }
+    }
+
+    pub fn put_cached_archive_entries(
+        &self,
+        archive_path: &str,
+        rows: &[ArchiveEntryRow],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM archive_entries WHERE archive_path = ?1",
+            [archive_path],
+        )?;
+        if !rows.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO archive_entries (
+                    archive_path, archive_size, archive_mtime_sec, archive_mtime_nsec,
+                    entry_path, uncompressed_size, crc32, block_offset, depth
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(archive_path, entry_path) DO UPDATE SET
+                     archive_size = excluded.archive_size,
+                     archive_mtime_sec = excluded.archive_mtime_sec,
+                     archive_mtime_nsec = excluded.archive_mtime_nsec,
+                     uncompressed_size = excluded.uncompressed_size,
+                     crc32 = excluded.crc32,
+                     block_offset = excluded.block_offset,
+                     depth = excluded.depth",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    archive_path,
+                    u64_to_i64(row.archive_size),
+                    row.archive_mtime_sec,
+                    i64::from(row.archive_mtime_nsec),
+                    row.entry_path,
+                    u64_to_i64(row.uncompressed_size),
+                    i64::from(row.crc32),
+                    u64_to_i64(row.block_offset),
+                    i64::from(row.depth),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn invalidate_path_prefix(&self, prefix: &str) -> Result<u64, DbError> {
         if prefix.is_empty() {
             return Ok(0);
@@ -709,12 +818,18 @@ impl Database {
             (format!("{clean}/"), format!("{clean}0"))
         };
 
-        let conn = self.conn.lock().expect("database mutex poisoned");
-        let deleted = conn.execute(
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let deleted_hashes = tx.execute(
             "DELETE FROM file_hashes WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
             params![clean, child_start, child_end],
         )?;
-        Ok(deleted as u64)
+        let deleted_archives = tx.execute(
+            "DELETE FROM archive_entries WHERE archive_path = ?1 OR (archive_path >= ?2 AND archive_path < ?3)",
+            params![clean, child_start, child_end],
+        )?;
+        tx.commit()?;
+        Ok((deleted_hashes + deleted_archives) as u64)
     }
 
     pub fn append_journal(&self, entry: &JournalEntry) -> Result<i64, DbError> {
@@ -1431,5 +1546,90 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn archive_entries_cache_hit_miss_replace_and_prefix_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+
+        assert_eq!(
+            db.get_cached_archive_entries("/vol/a/backup.tar.gz", 500, 1_700_000_000, 10)
+                .unwrap(),
+            None
+        );
+
+        let rows_a = vec![
+            ArchiveEntryRow {
+                archive_path: "/vol/a/backup.tar.gz".to_string(),
+                archive_size: 500,
+                archive_mtime_sec: 1_700_000_000,
+                archive_mtime_nsec: 10,
+                entry_path: "photos/one.jpg".to_string(),
+                uncompressed_size: 70_000,
+                crc32: 0xDEAD_BEEF,
+                block_offset: 512,
+                depth: 0,
+            },
+            ArchiveEntryRow {
+                archive_path: "/vol/a/backup.tar.gz".to_string(),
+                archive_size: 500,
+                archive_mtime_sec: 1_700_000_000,
+                archive_mtime_nsec: 10,
+                entry_path: "nested.zip::two.jpg".to_string(),
+                uncompressed_size: 80_000,
+                crc32: 0xCAFE_BABE,
+                block_offset: 4096,
+                depth: 1,
+            },
+        ];
+        db.put_cached_archive_entries("/vol/a/backup.tar.gz", &rows_a)
+            .unwrap();
+
+        let rows_ab = vec![ArchiveEntryRow {
+            archive_path: "/vol/ab/other.tar.gz".to_string(),
+            archive_size: 900,
+            archive_mtime_sec: 1_700_000_100,
+            archive_mtime_nsec: 0,
+            entry_path: "keep.bin".to_string(),
+            uncompressed_size: 90_000,
+            crc32: 0x1234_5678,
+            block_offset: 512,
+            depth: 0,
+        }];
+        db.put_cached_archive_entries("/vol/ab/other.tar.gz", &rows_ab)
+            .unwrap();
+
+        let hit = db
+            .get_cached_archive_entries("/vol/a/backup.tar.gz", 500, 1_700_000_000, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit, rows_a);
+
+        // Mtime or size mismatch misses cleanly.
+        assert_eq!(
+            db.get_cached_archive_entries("/vol/a/backup.tar.gz", 501, 1_700_000_000, 10)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_archive_entries("/vol/a/backup.tar.gz", 500, 1_700_000_000, 11)
+                .unwrap(),
+            None
+        );
+
+        // Prefix invalidation removes /vol/a/* while preserving /vol/ab/*.
+        let cleared = db.invalidate_path_prefix("/vol/a").unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(
+            db.get_cached_archive_entries("/vol/a/backup.tar.gz", 500, 1_700_000_000, 10)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_archive_entries("/vol/ab/other.tar.gz", 900, 1_700_000_100, 0)
+                .unwrap(),
+            Some(rows_ab)
+        );
     }
 }

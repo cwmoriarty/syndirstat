@@ -2619,6 +2619,7 @@ mod tests {
             in_recycle: false,
             is_keeper,
             locked_keeper: false,
+            ..Default::default()
         };
 
         let mut report = DuplicateReport {
@@ -2640,6 +2641,7 @@ mod tests {
                     mk_item("/vol/t1.bin", false),
                     mk_item("/vol/t2.bin", false),
                 ],
+                ..Default::default()
             }],
             ..Default::default()
         };

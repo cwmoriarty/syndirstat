@@ -183,10 +183,11 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
             .map(|mut item| {
                 let clean_path = lexical_clean(Path::new(&item.path));
                 let is_protected = path_matches_any(&clean_path, &protected_roots).is_some();
-                item.locked_keeper = is_protected;
+                let is_locked = is_protected || item.virtual_archive_entry;
+                item.locked_keeper = is_locked;
 
                 let is_recycled = item.in_recycle || has_recycle_component(&clean_path);
-                let intact = check_item_intact(&clean_path, group.kind, item.size);
+                let intact = check_item_intact(&item, &clean_path, group.kind, item.size);
                 let preferred_rank =
                     path_matches_any(&clean_path, &preferred_roots).unwrap_or(usize::MAX);
                 let file_name = if item.name.is_empty() {
@@ -200,7 +201,7 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
                 let key = RankKey {
                     is_recycled,
                     intact,
-                    is_protected,
+                    is_protected: is_locked,
                     preferred_rank,
                     mtime: item.mtime,
                     noisy: is_noisy_filename(&file_name),
@@ -268,7 +269,26 @@ fn has_recycle_component(path: &Path) -> bool {
     })
 }
 
-fn check_item_intact(clean_path: &Path, kind: DedupeGroupKind, expected_size: u64) -> bool {
+fn check_item_intact(
+    item: &crate::models::DuplicateItem,
+    clean_path: &Path,
+    kind: DedupeGroupKind,
+    expected_size: u64,
+) -> bool {
+    if kind == DedupeGroupKind::ArchiveEntry && item.virtual_archive_entry {
+        let container_raw = item
+            .archive_container
+            .as_deref()
+            .or_else(|| item.path.split_once("::").map(|(c, _)| c));
+        let Some(container_raw) = container_raw else {
+            return false;
+        };
+        let clean_container = lexical_clean(Path::new(container_raw));
+        let Ok(meta) = fs::symlink_metadata(&clean_container) else {
+            return false;
+        };
+        return !meta.file_type().is_symlink() && meta.is_file();
+    }
     let Ok(meta) = fs::symlink_metadata(clean_path) else {
         return false;
     };
@@ -276,7 +296,9 @@ fn check_item_intact(clean_path: &Path, kind: DedupeGroupKind, expected_size: u6
         return false;
     }
     match kind {
-        DedupeGroupKind::File => meta.is_file() && meta.len() == expected_size,
+        DedupeGroupKind::File | DedupeGroupKind::ArchiveEntry => {
+            meta.is_file() && meta.len() == expected_size
+        }
         DedupeGroupKind::Folder => meta.is_dir(),
     }
 }
@@ -413,10 +435,14 @@ fn meta_ino(_meta: &fs::Metadata) -> u64 {
     0
 }
 
+struct ValidatedKeeper {
+    clean_path: PathBuf,
+    meta: fs::Metadata,
+    is_virtual: bool,
+}
+
 /// Validates request-level invariants shared by `plan_remediation` and `execute_remediation`.
-fn validate_request_operations(
-    req: &RemediationRequest,
-) -> Result<Vec<(PathBuf, fs::Metadata)>, String> {
+fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<ValidatedKeeper>, String> {
     let mut keepers = Vec::with_capacity(req.operations.len());
     for op in &req.operations {
         if op.keeper_path.trim().is_empty() {
@@ -429,21 +455,65 @@ fn validate_request_operations(
             ));
         }
         let clean_keeper = lexical_clean(Path::new(&op.keeper_path));
-        let keeper_meta = fs::symlink_metadata(&clean_keeper)
-            .map_err(|e| format!("keeper path unavailable ({}): {e}", clean_keeper.display()))?;
-        if keeper_meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing symlink keeper path: {}",
-                clean_keeper.display()
-            ));
+        match fs::symlink_metadata(&clean_keeper) {
+            Ok(keeper_meta) => {
+                if keeper_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlink keeper path: {}",
+                        clean_keeper.display()
+                    ));
+                }
+                if !keeper_meta.is_file() && !keeper_meta.is_dir() {
+                    return Err(format!(
+                        "keeper path is neither regular file nor directory: {}",
+                        clean_keeper.display()
+                    ));
+                }
+                keepers.push(ValidatedKeeper {
+                    clean_path: clean_keeper,
+                    meta: keeper_meta,
+                    is_virtual: false,
+                });
+            }
+            Err(orig_err) => {
+                if let Some((container_raw, _entry)) = op.keeper_path.split_once("::")
+                    && !container_raw.trim().is_empty()
+                {
+                    if is_dsm_forbidden_path(container_raw) {
+                        return Err(format!(
+                            "refusing protected DSM system/snapshot keeper path: {}",
+                            op.keeper_path
+                        ));
+                    }
+                    let clean_container = lexical_clean(Path::new(container_raw));
+                    let container_meta = fs::symlink_metadata(&clean_container).map_err(|e| {
+                        format!("keeper path unavailable ({}): {e}", clean_keeper.display())
+                    })?;
+                    if container_meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlink keeper path: {}",
+                            clean_container.display()
+                        ));
+                    }
+                    if !container_meta.is_file() {
+                        return Err(format!(
+                            "keeper archive container is not a regular file: {}",
+                            clean_container.display()
+                        ));
+                    }
+                    keepers.push(ValidatedKeeper {
+                        clean_path: clean_container,
+                        meta: container_meta,
+                        is_virtual: true,
+                    });
+                } else {
+                    return Err(format!(
+                        "keeper path unavailable ({}): {orig_err}",
+                        clean_keeper.display()
+                    ));
+                }
+            }
         }
-        if !keeper_meta.is_file() && !keeper_meta.is_dir() {
-            return Err(format!(
-                "keeper path is neither regular file nor directory: {}",
-                clean_keeper.display()
-            ));
-        }
-        keepers.push((clean_keeper, keeper_meta));
     }
 
     let mut seen_targets = HashSet::new();
@@ -451,6 +521,11 @@ fn validate_request_operations(
         for target in &op.target_paths {
             if target.trim().is_empty() {
                 return Err(format!("group {} contains empty target path", op.group_id));
+            }
+            if target.contains("::") && fs::symlink_metadata(Path::new(target)).is_err() {
+                return Err(format!(
+                    "cannot directly remediate virtual archive entry: {target}"
+                ));
             }
             if is_dsm_forbidden_path(target) {
                 return Err(format!(
@@ -464,7 +539,8 @@ fn validate_request_operations(
                     clean_target.display()
                 ));
             }
-            for (clean_keeper, _) in &keepers {
+            for keeper in &keepers {
+                let clean_keeper = &keeper.clean_path;
                 if clean_target == *clean_keeper {
                     return Err(format!(
                         "target_paths must not include keeper_path ({})",
@@ -721,6 +797,7 @@ fn evaluate_target<F>(
     platform: &dyn PlatformOps,
     clean_keeper: &Path,
     keeper_meta: &fs::Metadata,
+    keeper_is_virtual: bool,
     clean_target: &Path,
     reserved_dests: &mut HashSet<PathBuf>,
     dev_of: &F,
@@ -740,7 +817,7 @@ where
                 apparent_bytes: 0,
                 physical_freed_bytes: 0,
                 pinned_bytes: 0,
-                is_dir: keeper_meta.is_dir(),
+                is_dir: !keeper_is_virtual && keeper_meta.is_dir(),
             };
         }
     };
@@ -759,7 +836,8 @@ where
         };
     }
 
-    if keeper_meta.is_dir() != target_meta.is_dir() {
+    let keeper_is_dir = !keeper_is_virtual && keeper_meta.is_dir();
+    if keeper_is_dir != target_meta.is_dir() {
         return TargetEvaluation {
             dest_path: None,
             eligible: false,
@@ -786,7 +864,12 @@ where
         mismatch_err,
     ) = if !is_dir {
         let t_size = target_meta.len();
-        if t_size != keeper_meta.len() {
+        if keeper_is_virtual {
+            let t_ext = inspect_extents_or_fallback(platform, clean_target, t_size);
+            let non_shared = t_ext.physical_non_shared.min(t_size);
+            let pinned = t_ext.shared_bytes.min(t_size);
+            (t_size, non_shared, pinned, false, false, false, None)
+        } else if t_size != keeper_meta.len() {
             (
                 t_size,
                 0,
@@ -1067,6 +1150,21 @@ where
             }
         }
         RemediationAction::Hardlink => {
+            if keeper_is_virtual {
+                return TargetEvaluation {
+                    dest_path: None,
+                    eligible: false,
+                    is_skip: true,
+                    reason: Some(
+                        "cannot hardlink against virtual archive entry keeper".to_string(),
+                    ),
+                    warning: None,
+                    apparent_bytes,
+                    physical_freed_bytes: 0,
+                    pinned_bytes: raw_pinned,
+                    is_dir,
+                };
+            }
             if cross_dev {
                 return TargetEvaluation {
                     dest_path: None,
@@ -1106,6 +1204,19 @@ where
             }
         }
         RemediationAction::Reflink => {
+            if keeper_is_virtual {
+                return TargetEvaluation {
+                    dest_path: None,
+                    eligible: false,
+                    is_skip: true,
+                    reason: Some("cannot reflink against virtual archive entry keeper".to_string()),
+                    warning: None,
+                    apparent_bytes,
+                    physical_freed_bytes: 0,
+                    pinned_bytes: raw_pinned,
+                    is_dir,
+                };
+            }
             if cross_dev {
                 return TargetEvaluation {
                     dest_path: None,
@@ -1197,14 +1308,15 @@ where
 
     let mut reserved_dests = HashSet::new();
 
-    for (op, (clean_keeper, keeper_meta)) in req.operations.iter().zip(keepers.iter()) {
+    for (op, keeper) in req.operations.iter().zip(keepers.iter()) {
         for raw_target in &op.target_paths {
             let clean_target = lexical_clean(Path::new(raw_target));
             let eval = evaluate_target(
                 req,
                 platform,
-                clean_keeper,
-                keeper_meta,
+                &keeper.clean_path,
+                &keeper.meta,
+                keeper.is_virtual,
                 &clean_target,
                 &mut reserved_dests,
                 dev_of,
@@ -1265,14 +1377,14 @@ where
 
     // Upfront DSM #recycle pre-check before mutating anything on disk.
     if req.action == RemediationAction::Recycle && !req.dry_run && !req.create_recycle_if_missing {
-        for (op, (clean_keeper, _)) in req.operations.iter().zip(keepers.iter()) {
+        for (op, keeper) in req.operations.iter().zip(keepers.iter()) {
             for raw_target in &op.target_paths {
                 let clean_target = lexical_clean(Path::new(raw_target));
                 if has_recycle_component(&clean_target) {
                     continue;
                 }
                 if let Ok(loc) =
-                    resolve_recycle_location(&clean_target, clean_keeper, &req.scan_root)
+                    resolve_recycle_location(&clean_target, &keeper.clean_path, &req.scan_root)
                     && loc.is_dsm_share
                     && !loc.recycle_root.is_dir()
                 {
@@ -1295,14 +1407,15 @@ where
     };
     let mut dry_reserved_dests = HashSet::new();
 
-    for (op, (clean_keeper, keeper_meta)) in req.operations.iter().zip(keepers.iter()) {
+    for (op, keeper) in req.operations.iter().zip(keepers.iter()) {
         for raw_target in &op.target_paths {
             let clean_target = lexical_clean(Path::new(raw_target));
             let eval = evaluate_target(
                 req,
                 platform,
-                clean_keeper,
-                keeper_meta,
+                &keeper.clean_path,
+                &keeper.meta,
+                keeper.is_virtual,
                 &clean_target,
                 &mut dry_reserved_dests,
                 dev_of,
@@ -1382,8 +1495,14 @@ where
                 continue;
             }
 
-            let exec_res =
-                execute_single_item(req, platform, clean_keeper, &clean_target, eval.is_dir);
+            let exec_res = execute_single_item(
+                req,
+                platform,
+                &keeper.clean_path,
+                keeper.is_virtual,
+                &clean_target,
+                eval.is_dir,
+            );
 
             match exec_res {
                 Ok(dest_path) => {
@@ -1604,15 +1723,52 @@ fn verify_folder_pair_matches(
     Ok(pairs)
 }
 
+fn verify_virtual_keeper_and_target(
+    keeper_container: &Path,
+    target_file: &Path,
+) -> Result<(), String> {
+    let k_meta = fs::symlink_metadata(keeper_container).map_err(|e| {
+        format!(
+            "keeper archive container unavailable before mutation ({}): {e}",
+            keeper_container.display()
+        )
+    })?;
+    if k_meta.file_type().is_symlink() || !k_meta.is_file() {
+        return Err(format!(
+            "keeper archive container is not a regular file: {}",
+            keeper_container.display()
+        ));
+    }
+    let t_meta = fs::symlink_metadata(target_file).map_err(|e| {
+        format!(
+            "target file unavailable before mutation ({}): {e}",
+            target_file.display()
+        )
+    })?;
+    if t_meta.file_type().is_symlink() || !t_meta.is_file() {
+        return Err(format!(
+            "target is not a regular file: {}",
+            target_file.display()
+        ));
+    }
+    Ok(())
+}
+
 fn execute_single_item(
     req: &RemediationRequest,
     platform: &dyn PlatformOps,
     clean_keeper: &Path,
+    keeper_is_virtual: bool,
     clean_target: &Path,
     is_dir: bool,
 ) -> Result<Option<String>, String> {
     if !is_dir {
-        let len = verify_file_pair_matches(clean_keeper, clean_target)?;
+        let len = if keeper_is_virtual {
+            verify_virtual_keeper_and_target(clean_keeper, clean_target)?;
+            0
+        } else {
+            verify_file_pair_matches(clean_keeper, clean_target)?
+        };
         match req.action {
             RemediationAction::Recycle => {
                 let dest = move_to_recycle(
@@ -1630,10 +1786,16 @@ fn execute_single_item(
                 Ok(None)
             }
             RemediationAction::Hardlink => {
+                if keeper_is_virtual {
+                    return Err("cannot hardlink against virtual archive entry keeper".to_string());
+                }
                 atomic_replace_hardlink(clean_keeper, clean_target)?;
                 Ok(None)
             }
             RemediationAction::Reflink => {
+                if keeper_is_virtual {
+                    return Err("cannot reflink against virtual archive entry keeper".to_string());
+                }
                 if len > 0 {
                     platform
                         .dedupe_extents(clean_keeper, clean_target, len)
@@ -1968,6 +2130,7 @@ mod tests {
             in_recycle,
             is_keeper: false,
             locked_keeper: false,
+            ..Default::default()
         }
     }
 
@@ -1982,6 +2145,7 @@ mod tests {
             physical_reclaimable_bytes: size.saturating_mul(items.len().saturating_sub(1) as u64),
             already_reflinked: false,
             items,
+            ..Default::default()
         }
     }
 
@@ -2824,5 +2988,74 @@ mod tests {
         };
         let err = plan_remediation(&cross_nested_req, &platform).unwrap_err();
         assert!(err.contains("nested inside keeper_path"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_virtual_archive_target_and_allows_remediating_matching_unpacked_file() {
+        let tmp = TempDir::new().unwrap();
+        let archive_path = tmp.path().join("backup.zip");
+        let unpacked_path = tmp.path().join("photo.bin");
+        fs::write(&archive_path, b"PK\x05\x06dummyzip").unwrap();
+        fs::write(&unpacked_path, vec![0x42u8; 4096]).unwrap();
+        let platform = MockPlatform::default();
+
+        let virtual_entry = format!("{}::inner/photo.bin", archive_path.display());
+
+        // Reject virtual archive entry as a remediation target.
+        let bad_req = RemediationRequest {
+            action: RemediationAction::Recycle,
+            dry_run: true,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "arch-1".to_string(),
+                keeper_path: unpacked_path.to_string_lossy().into_owned(),
+                target_paths: vec![virtual_entry.clone()],
+            }],
+            ..Default::default()
+        };
+        let err = plan_remediation(&bad_req, &platform).unwrap_err();
+        assert!(
+            err.contains("cannot directly remediate virtual archive entry"),
+            "unexpected error: {err}"
+        );
+
+        // Hardlink/reflink against virtual keeper is skipped safely.
+        let reflink_req = RemediationRequest {
+            action: RemediationAction::Reflink,
+            dry_run: true,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "arch-1".to_string(),
+                keeper_path: virtual_entry.clone(),
+                target_paths: vec![unpacked_path.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        let reflink_plan = plan_remediation(&reflink_req, &platform).unwrap();
+        assert_eq!(reflink_plan.eligible_count, 0);
+        assert!(!reflink_plan.items[0].eligible);
+
+        // Recycling the matching unpacked file while keeping the archive succeeds.
+        let recycle_req = RemediationRequest {
+            action: RemediationAction::Recycle,
+            dry_run: false,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "arch-1".to_string(),
+                keeper_path: virtual_entry.clone(),
+                target_paths: vec![unpacked_path.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        let plan = plan_remediation(&recycle_req, &platform).unwrap();
+        assert_eq!(plan.eligible_count, 1);
+        assert_eq!(plan.apparent_bytes, 4096);
+
+        let outcome = execute_remediation(&recycle_req, &platform, None).unwrap();
+        assert_eq!(outcome.succeeded, 1);
+        assert_eq!(outcome.failed, 0);
+        assert!(!unpacked_path.exists());
+        assert!(archive_path.exists());
+        assert!(tmp.path().join("#recycle/photo.bin").exists());
     }
 }

@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod bloat;
 pub mod db;
 pub mod dedupe;

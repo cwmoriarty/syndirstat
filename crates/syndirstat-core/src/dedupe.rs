@@ -22,18 +22,18 @@ const XATTR_BLAKE3_KEY: &str = "user.syndirstat.blake3";
 const DB_BATCH_SIZE: usize = 500;
 
 #[derive(Debug, Clone)]
-struct FileEntry {
-    node_id: NodeId,
-    parent_dir: Option<NodeId>,
-    path: PathBuf,
-    name: String,
-    scan_size: u64,
-    allocated: u64,
-    scan_mtime_sec: i64,
-    scan_mtime_nsec: u32,
-    lstat_dev: u64,
-    lstat_ino: u64,
-    in_recycle: bool,
+pub(crate) struct FileEntry {
+    pub(crate) node_id: NodeId,
+    pub(crate) parent_dir: Option<NodeId>,
+    pub(crate) path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) scan_size: u64,
+    pub(crate) allocated: u64,
+    pub(crate) scan_mtime_sec: i64,
+    pub(crate) scan_mtime_nsec: u32,
+    pub(crate) lstat_dev: u64,
+    pub(crate) lstat_ino: u64,
+    pub(crate) in_recycle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,18 +56,18 @@ struct DirInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadFailure {
+pub(crate) enum ReadFailure {
     Mutated,
     IoError,
     Cancelled,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ExpectedFileMeta {
-    node_id: NodeId,
-    size: u64,
-    mtime_sec: i64,
-    mtime_nsec: u32,
+pub(crate) struct ExpectedFileMeta {
+    pub(crate) node_id: NodeId,
+    pub(crate) size: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: u32,
 }
 
 struct PartialHashResult {
@@ -765,6 +765,7 @@ pub fn find_exact_duplicates(
                         in_recycle: d.in_recycle,
                         is_keeper: idx == 0,
                         locked_keeper: false,
+                        ..Default::default()
                     }
                 })
                 .collect();
@@ -817,6 +818,7 @@ pub fn find_exact_duplicates(
                     physical_reclaimable_bytes,
                     already_reflinked: all_files_reflinked,
                     items,
+                    ..Default::default()
                 },
                 uncovered_dup_files,
                 uncovered_reclaimable,
@@ -913,6 +915,7 @@ pub fn find_exact_duplicates(
                     in_recycle: f.in_recycle,
                     is_keeper: i == 0,
                     locked_keeper: false,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -942,6 +945,7 @@ pub fn find_exact_duplicates(
             physical_reclaimable_bytes,
             already_reflinked,
             items,
+            ..Default::default()
         });
     }
 
@@ -1210,6 +1214,27 @@ fn emit_cancelled(
         active: false,
         error: "cancelled".to_string(),
     });
+}
+
+pub(crate) fn collect_scoped_files(
+    tree: &ScanTree,
+    scan_root: &Path,
+    scope_path: Option<&str>,
+    ignore_eadir: bool,
+    include_recycle: bool,
+) -> Vec<FileEntry> {
+    let params = ExactDedupeParams {
+        scope_path: scope_path.map(str::to_string),
+        ignore_eadir,
+        include_recycle,
+        ..ExactDedupeParams::default()
+    };
+    let Some((scope_id, resolved_path, initial_in_recycle)) =
+        resolve_scope(tree, scan_root, &params)
+    else {
+        return Vec::new();
+    };
+    collect_scope_tree(tree, scope_id, &resolved_path, initial_in_recycle, &params).files
 }
 
 fn resolve_scope(
@@ -1635,7 +1660,7 @@ fn mark_dir_chain_ineligible(
     }
 }
 
-fn verify_file_lstat(entry: &mut FileEntry) -> bool {
+pub(crate) fn verify_file_lstat(entry: &mut FileEntry) -> bool {
     let Ok(meta) = fs::symlink_metadata(&entry.path) else {
         return false;
     };
@@ -1654,7 +1679,7 @@ fn verify_file_lstat(entry: &mut FileEntry) -> bool {
     true
 }
 
-fn fstat_matches(f: &File, expected: &ExpectedFileMeta) -> bool {
+pub(crate) fn fstat_matches(f: &File, expected: &ExpectedFileMeta) -> bool {
     let Ok(meta) = f.metadata() else {
         return false;
     };
@@ -1665,7 +1690,7 @@ fn fstat_matches(f: &File, expected: &ExpectedFileMeta) -> bool {
     sec == expected.mtime_sec && nsec == expected.mtime_nsec
 }
 
-fn partial_hash_file(
+pub(crate) fn partial_hash_file(
     item: &ScheduledFile,
     expected: &ExpectedFileMeta,
     cancel: &AtomicBool,
@@ -1704,7 +1729,7 @@ fn partial_hash_file(
     Ok(hasher.digest128())
 }
 
-fn full_hash_file(
+pub(crate) fn full_hash_file(
     item: &ScheduledFile,
     expected: &ExpectedFileMeta,
     algo: HashAlgo,
@@ -1806,7 +1831,7 @@ fn empty_digest_for_algo(algo: HashAlgo) -> String {
     }
 }
 
-fn lookup_cached_digest(
+pub(crate) fn lookup_cached_digest(
     path: &Path,
     size: u64,
     mtime_sec: i64,
@@ -1884,7 +1909,7 @@ fn write_xattr_digest(path: &Path, size: u64, mtime_sec: i64, mtime_nsec: u32, d
     let _ = xattr::set(path, XATTR_BLAKE3_KEY, val.as_bytes());
 }
 
-fn flush_db_cache(db: Option<&Database>, pending: &mut Vec<CachedHashRow>) {
+pub(crate) fn flush_db_cache(db: Option<&Database>, pending: &mut Vec<CachedHashRow>) {
     if pending.is_empty() {
         return;
     }
@@ -1894,7 +1919,7 @@ fn flush_db_cache(db: Option<&Database>, pending: &mut Vec<CachedHashRow>) {
     pending.clear();
 }
 
-fn inspect_cached_extent(
+pub(crate) fn inspect_cached_extent(
     platform: &dyn PlatformOps,
     cache: &mut HashMap<PathBuf, ExtentSummary>,
     path: &Path,
@@ -1915,7 +1940,7 @@ fn inspect_cached_extent(
     summary
 }
 
-fn compare_file_preference(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
+pub(crate) fn compare_file_preference(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
     a.in_recycle
         .cmp(&b.in_recycle)
         .then_with(|| a.scan_mtime_sec.cmp(&b.scan_mtime_sec))
@@ -2093,13 +2118,13 @@ fn meta_ino(_meta: &fs::Metadata) -> u64 {
 }
 
 #[cfg(unix)]
-fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
+pub(crate) fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
     use std::os::unix::fs::MetadataExt;
     (meta.mtime(), meta.mtime_nsec().clamp(0, 999_999_999) as u32)
 }
 
 #[cfg(not(unix))]
-fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
+pub(crate) fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
     use std::time::UNIX_EPOCH;
     let secs = meta
         .modified()

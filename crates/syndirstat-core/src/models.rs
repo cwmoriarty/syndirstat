@@ -10,6 +10,14 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedFolder {
     pub name: String,
@@ -477,14 +485,107 @@ impl Default for ExactDedupeParams {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DedupeGroupKind {
-    File,
-    Folder,
+pub enum DedupeMode {
+    #[default]
+    Exact,
+    Image,
+    Video,
+    Archive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveMode {
+    WholeOnly,
+    #[default]
+    HeaderCrcXray,
+    DeepStream,
+}
+
+fn default_nested_depth() -> u8 {
+    1
+}
+
+fn default_max_archive_ram_mb() -> u64 {
+    256
+}
+
+fn deserialize_clamped_nested_depth<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u8::deserialize(deserializer)?.min(3))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchiveDedupeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default = "default_dedupe_min_size")]
+    pub min_size: u64,
+    #[serde(default)]
+    pub archive_mode: ArchiveMode,
+    #[serde(
+        default = "default_nested_depth",
+        deserialize_with = "deserialize_clamped_nested_depth"
+    )]
+    pub nested_depth: u8,
+    #[serde(default = "default_max_archive_ram_mb")]
+    pub max_archive_ram_mb: u64,
+    #[serde(default = "default_true")]
+    pub ignore_eadir: bool,
+    #[serde(default)]
+    pub include_recycle: bool,
+}
+
+impl Default for ArchiveDedupeParams {
+    fn default() -> Self {
+        Self {
+            scope_path: None,
+            min_size: default_dedupe_min_size(),
+            archive_mode: ArchiveMode::HeaderCrcXray,
+            nested_depth: default_nested_depth(),
+            max_archive_ram_mb: default_max_archive_ram_mb(),
+            ignore_eadir: true,
+            include_recycle: false,
+        }
+    }
+}
+
+impl ArchiveDedupeParams {
+    pub fn effective_nested_depth(&self) -> u8 {
+        self.nested_depth.min(3)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveEntryRow {
+    pub archive_path: String,
+    pub archive_size: u64,
+    pub archive_mtime_sec: i64,
+    pub archive_mtime_nsec: u32,
+    pub entry_path: String,
+    pub uncompressed_size: u64,
+    pub crc32: u32,
+    pub block_offset: u64,
+    pub depth: u8,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupeGroupKind {
+    #[default]
+    File,
+    Folder,
+    ArchiveEntry,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateItem {
     pub path: String,
     pub name: String,
@@ -497,9 +598,63 @@ pub struct DuplicateItem {
     pub in_recycle: bool,
     pub is_keeper: bool,
     pub locked_keeper: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtual_archive_entry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lossless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exif_timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub exif_fields: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corrupt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defect_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_offset_secs: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl DuplicateItem {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        path: String,
+        name: String,
+        size: u64,
+        allocated: u64,
+        mtime: i64,
+        dev: u64,
+        ino: u64,
+        in_recycle: bool,
+    ) -> Self {
+        Self {
+            path,
+            name,
+            size,
+            allocated,
+            mtime,
+            dev,
+            ino,
+            in_recycle,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateGroup {
     pub id: String,
     pub kind: DedupeGroupKind,
@@ -509,6 +664,12 @@ pub struct DuplicateGroup {
     pub physical_reclaimable_bytes: u64,
     pub already_reflinked: bool,
     pub items: Vec<DuplicateItem>,
+    #[serde(default)]
+    pub mode: DedupeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_offset_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,6 +692,8 @@ pub struct DuplicateReport {
     pub scope_path: Option<String>,
     pub min_size_bytes: u64,
     pub hash_algo: HashAlgo,
+    #[serde(default)]
+    pub mode: DedupeMode,
     pub groups_count: usize,
     pub folder_groups_count: usize,
     pub file_groups_count: usize,
@@ -542,6 +705,8 @@ pub struct DuplicateReport {
     pub duration_secs: f64,
     #[serde(default)]
     pub groups: Vec<DuplicateGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01T00:00:00Z) to an RFC3339 UTC string.
@@ -708,5 +873,75 @@ mod tests {
         assert_eq!(parsed.stale_access_days, 365);
         assert!(parsed.exclude_patterns.is_empty());
         assert_eq!(parsed.alerts.volume_percent_threshold, 90);
+    }
+
+    #[test]
+    fn archive_dedupe_params_defaults_and_nested_depth_clamp() {
+        let defaults = ArchiveDedupeParams::default();
+        assert_eq!(defaults.min_size, 65_536);
+        assert_eq!(defaults.archive_mode, ArchiveMode::HeaderCrcXray);
+        assert_eq!(defaults.nested_depth, 1);
+        assert_eq!(defaults.max_archive_ram_mb, 256);
+        assert!(defaults.ignore_eadir);
+        assert!(!defaults.include_recycle);
+
+        let raw = br#"{"nested_depth": 9, "archive_mode": "deep_stream"}"#;
+        let parsed: ArchiveDedupeParams = serde_json::from_slice(raw).unwrap();
+        assert_eq!(parsed.nested_depth, 3);
+        assert_eq!(parsed.effective_nested_depth(), 3);
+        assert_eq!(parsed.archive_mode, ArchiveMode::DeepStream);
+        assert_eq!(parsed.min_size, 65_536);
+    }
+
+    #[test]
+    fn v200_duplicate_report_json_remains_backward_compatible() {
+        let v2_json = br#"{
+            "snapshot_id": "snap-1",
+            "root_path": "/volume1/media",
+            "min_size_bytes": 65536,
+            "hash_algo": "blake3",
+            "groups_count": 1,
+            "folder_groups_count": 0,
+            "file_groups_count": 1,
+            "duplicate_files_count": 1,
+            "reclaimable_bytes": 1024,
+            "physical_reclaimable_bytes": 1024,
+            "files_examined": 2,
+            "files_hashed": 2,
+            "duration_secs": 0.1,
+            "groups": [{
+                "id": "file:1024:abc",
+                "kind": "file",
+                "hash": "abc",
+                "size": 1024,
+                "reclaimable_bytes": 1024,
+                "physical_reclaimable_bytes": 1024,
+                "already_reflinked": false,
+                "items": [{
+                    "path": "/volume1/media/a.bin",
+                    "name": "a.bin",
+                    "size": 1024,
+                    "allocated": 4096,
+                    "mtime": 1700000000,
+                    "dev": 1,
+                    "ino": 10,
+                    "shared_extents": false,
+                    "in_recycle": false,
+                    "is_keeper": true,
+                    "locked_keeper": false
+                }]
+            }]
+        }"#;
+        let parsed: DuplicateReport = serde_json::from_slice(v2_json).unwrap();
+        assert_eq!(parsed.mode, DedupeMode::Exact);
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.groups[0].mode, DedupeMode::Exact);
+        assert!(!parsed.groups[0].items[0].virtual_archive_entry);
+        assert_eq!(parsed.groups[0].items[0].archive_container, None);
+
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("virtual_archive_entry"));
+        assert!(!reserialized.contains("similarity_pct"));
+        assert!(!reserialized.contains("warnings"));
     }
 }
