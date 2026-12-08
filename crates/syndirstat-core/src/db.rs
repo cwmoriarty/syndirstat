@@ -12,7 +12,7 @@ use crate::models::{
     ScanSchedule, ScanSnapshot, ShareSize, SnapshotSummary, VolumeInfo, new_uuid_v4, now_rfc3339,
     now_unix_secs, unix_to_rfc3339,
 };
-pub use crate::models::{ArchiveEntryRow, CachedHashRow, JournalEntry};
+pub use crate::models::{ArchiveEntryRow, CachedHashRow, JournalEntry, MediaSignatureRow};
 use crate::platform::ensure_local_db_dir;
 use crate::tree_json::{read_tree_gzip, write_tree_gzip};
 
@@ -81,6 +81,28 @@ CREATE TABLE IF NOT EXISTS archive_entries (
     PRIMARY KEY (archive_path, entry_path)
 );
 CREATE INDEX IF NOT EXISTS idx_archive_entries_path ON archive_entries(archive_path);
+
+CREATE TABLE IF NOT EXISTS media_signatures (
+    path TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    hash_type TEXT NOT NULL,
+    hash_bits INTEGER NOT NULL,
+    signature_blob BLOB NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    duration_ms INTEGER,
+    codec TEXT,
+    bitrate INTEGER,
+    exif_fields INTEGER NOT NULL DEFAULT 0,
+    exif_timestamp INTEGER,
+    corrupt INTEGER NOT NULL DEFAULT 0,
+    corrupt_reason TEXT,
+    PRIMARY KEY (path, kind, hash_type, hash_bits)
+);
+CREATE INDEX IF NOT EXISTS idx_media_signatures_path ON media_signatures(path);
+CREATE INDEX IF NOT EXISTS idx_media_signatures_kind_hash ON media_signatures(kind, hash_type, hash_bits);
 
 CREATE TABLE IF NOT EXISTS remediation_journal (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -801,6 +823,120 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_cached_media_signature(
+        &self,
+        path: &str,
+        mtime_ns: i64,
+        size: u64,
+        kind: &str,
+        hash_type: &str,
+        hash_bits: u16,
+    ) -> Result<Option<MediaSignatureRow>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT path, mtime_ns, size, kind, hash_type, hash_bits, signature_blob,
+                        width, height, duration_ms, codec, bitrate, exif_fields,
+                        exif_timestamp, corrupt, corrupt_reason
+                 FROM media_signatures
+                 WHERE path = ?1 AND kind = ?2 AND hash_type = ?3 AND hash_bits = ?4
+                   AND mtime_ns = ?5 AND size = ?6",
+                params![
+                    path,
+                    kind,
+                    hash_type,
+                    i64::from(hash_bits),
+                    mtime_ns,
+                    u64_to_i64(size),
+                ],
+                |row| {
+                    let hash_bits_raw: i64 = row.get(5)?;
+                    let width_raw: Option<i64> = row.get(7)?;
+                    let height_raw: Option<i64> = row.get(8)?;
+                    let duration_raw: Option<i64> = row.get(9)?;
+                    let bitrate_raw: Option<i64> = row.get(11)?;
+                    let exif_fields_raw: i64 = row.get(12)?;
+                    let corrupt_raw: i64 = row.get(14)?;
+                    Ok(MediaSignatureRow {
+                        path: row.get(0)?,
+                        mtime_ns: row.get(1)?,
+                        size: i64_to_u64(row.get(2)?),
+                        kind: row.get(3)?,
+                        hash_type: row.get(4)?,
+                        hash_bits: hash_bits_raw.clamp(0, i64::from(u16::MAX)) as u16,
+                        signature_blob: row.get(6)?,
+                        width: width_raw.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                        height: height_raw.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                        duration_ms: duration_raw.map(i64_to_u64),
+                        codec: row.get(10)?,
+                        bitrate: bitrate_raw.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                        exif_fields: exif_fields_raw.clamp(0, i64::from(u16::MAX)) as u16,
+                        exif_timestamp: row.get(13)?,
+                        corrupt: corrupt_raw != 0,
+                        corrupt_reason: row.get(15)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn put_cached_media_signature(&self, row: &MediaSignatureRow) -> Result<(), DbError> {
+        self.put_cached_media_signatures(std::slice::from_ref(row))
+    }
+
+    pub fn put_cached_media_signatures(&self, rows: &[MediaSignatureRow]) -> Result<(), DbError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO media_signatures (
+                    path, mtime_ns, size, kind, hash_type, hash_bits, signature_blob,
+                    width, height, duration_ms, codec, bitrate, exif_fields,
+                    exif_timestamp, corrupt, corrupt_reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(path, kind, hash_type, hash_bits) DO UPDATE SET
+                     mtime_ns = excluded.mtime_ns,
+                     size = excluded.size,
+                     signature_blob = excluded.signature_blob,
+                     width = excluded.width,
+                     height = excluded.height,
+                     duration_ms = excluded.duration_ms,
+                     codec = excluded.codec,
+                     bitrate = excluded.bitrate,
+                     exif_fields = excluded.exif_fields,
+                     exif_timestamp = excluded.exif_timestamp,
+                     corrupt = excluded.corrupt,
+                     corrupt_reason = excluded.corrupt_reason",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.path,
+                    row.mtime_ns,
+                    u64_to_i64(row.size),
+                    row.kind,
+                    row.hash_type,
+                    i64::from(row.hash_bits),
+                    row.signature_blob,
+                    row.width.map(i64::from),
+                    row.height.map(i64::from),
+                    row.duration_ms.map(u64_to_i64),
+                    row.codec,
+                    row.bitrate.map(i64::from),
+                    i64::from(row.exif_fields),
+                    row.exif_timestamp,
+                    if row.corrupt { 1i64 } else { 0i64 },
+                    row.corrupt_reason,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn invalidate_path_prefix(&self, prefix: &str) -> Result<u64, DbError> {
         if prefix.is_empty() {
             return Ok(0);
@@ -828,8 +964,12 @@ impl Database {
             "DELETE FROM archive_entries WHERE archive_path = ?1 OR (archive_path >= ?2 AND archive_path < ?3)",
             params![clean, child_start, child_end],
         )?;
+        let deleted_media = tx.execute(
+            "DELETE FROM media_signatures WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            params![clean, child_start, child_end],
+        )?;
         tx.commit()?;
-        Ok((deleted_hashes + deleted_archives) as u64)
+        Ok((deleted_hashes + deleted_archives + deleted_media) as u64)
     }
 
     pub fn append_journal(&self, entry: &JournalEntry) -> Result<i64, DbError> {
@@ -1630,6 +1770,129 @@ mod tests {
             db.get_cached_archive_entries("/vol/ab/other.tar.gz", 900, 1_700_000_100, 0)
                 .unwrap(),
             Some(rows_ab)
+        );
+    }
+
+    #[test]
+    fn media_signatures_cache_hit_miss_and_prefix_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+
+        let row_a = MediaSignatureRow {
+            path: "/vol/photos/a.jpg".to_string(),
+            mtime_ns: 1_700_000_000_123_456_789,
+            size: 12_345,
+            kind: "image".to_string(),
+            hash_type: "p_hash".to_string(),
+            hash_bits: 256,
+            signature_blob: vec![1, 2, 3, 4],
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: None,
+            codec: Some("jpeg".to_string()),
+            bitrate: None,
+            exif_fields: 18,
+            exif_timestamp: Some(1_700_000_000),
+            corrupt: false,
+            corrupt_reason: None,
+        };
+        let row_ab = MediaSignatureRow {
+            path: "/vol/photos_backup/b.jpg".to_string(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            size: 54_321,
+            kind: "image".to_string(),
+            hash_type: "p_hash".to_string(),
+            hash_bits: 256,
+            signature_blob: vec![5, 6, 7, 8],
+            width: Some(800),
+            height: Some(600),
+            duration_ms: None,
+            codec: Some("jpeg".to_string()),
+            bitrate: None,
+            exif_fields: 0,
+            exif_timestamp: None,
+            corrupt: true,
+            corrupt_reason: Some("truncated JPEG (missing EOI)".to_string()),
+        };
+
+        db.put_cached_media_signature(&row_a).unwrap();
+        db.put_cached_media_signature(&row_ab).unwrap();
+
+        let hit = db
+            .get_cached_media_signature(
+                "/vol/photos/a.jpg",
+                1_700_000_000_123_456_789,
+                12_345,
+                "image",
+                "p_hash",
+                256,
+            )
+            .unwrap();
+        assert_eq!(hit, Some(row_a.clone()));
+
+        // Mtime, size, hash_type, or hash_bits mismatch misses cleanly.
+        assert_eq!(
+            db.get_cached_media_signature(
+                "/vol/photos/a.jpg",
+                1_700_000_000_000_000_000,
+                12_345,
+                "image",
+                "p_hash",
+                256,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_media_signature(
+                "/vol/photos/a.jpg",
+                1_700_000_000_123_456_789,
+                99_999,
+                "image",
+                "p_hash",
+                256,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_media_signature(
+                "/vol/photos/a.jpg",
+                1_700_000_000_123_456_789,
+                12_345,
+                "image",
+                "p_hash",
+                64,
+            )
+            .unwrap(),
+            None
+        );
+
+        let cleared = db.invalidate_path_prefix("/vol/photos").unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            db.get_cached_media_signature(
+                "/vol/photos/a.jpg",
+                1_700_000_000_123_456_789,
+                12_345,
+                "image",
+                "p_hash",
+                256,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_media_signature(
+                "/vol/photos_backup/b.jpg",
+                1_700_000_000_000_000_000,
+                54_321,
+                "image",
+                "p_hash",
+                256,
+            )
+            .unwrap(),
+            Some(row_ab)
         );
     }
 }

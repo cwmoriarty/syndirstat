@@ -574,6 +574,144 @@ pub struct ArchiveEntryRow {
     pub depth: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageHashType {
+    #[default]
+    #[serde(alias = "pHash", alias = "phash")]
+    PHash,
+    #[serde(alias = "dHash", alias = "dhash")]
+    DHash,
+    #[serde(alias = "wHash", alias = "whash")]
+    WHash,
+    #[serde(alias = "Haar")]
+    Haar,
+    #[serde(alias = "CNN")]
+    Cnn,
+}
+
+impl ImageHashType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PHash => "p_hash",
+            Self::DHash => "d_hash",
+            Self::WHash => "w_hash",
+            Self::Haar => "haar",
+            Self::Cnn => "cnn",
+        }
+    }
+}
+
+fn default_image_hash_bits() -> u16 {
+    256
+}
+
+fn default_image_similarity_pct() -> f32 {
+    95.0
+}
+
+fn normalize_image_hash_bits(bits: u16) -> u16 {
+    match bits {
+        0 => 256,
+        1..=160 => 64,
+        _ => 256,
+    }
+}
+
+fn clamp_image_similarity_pct(pct: f32) -> f32 {
+    if pct.is_nan() {
+        95.0
+    } else {
+        pct.clamp(85.0, 100.0)
+    }
+}
+
+fn deserialize_normalized_hash_bits<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_image_hash_bits(u16::deserialize(deserializer)?))
+}
+
+fn deserialize_clamped_similarity_pct<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_image_similarity_pct(f32::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageDedupeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default)]
+    pub min_size: u64,
+    #[serde(default)]
+    pub hash_type: ImageHashType,
+    #[serde(
+        default = "default_image_hash_bits",
+        deserialize_with = "deserialize_normalized_hash_bits"
+    )]
+    pub hash_bits: u16,
+    #[serde(
+        default = "default_image_similarity_pct",
+        deserialize_with = "deserialize_clamped_similarity_pct"
+    )]
+    pub similarity_pct: f32,
+    #[serde(default = "default_true")]
+    pub flag_corrupt_jpeg: bool,
+    #[serde(default = "default_true")]
+    pub ignore_eadir: bool,
+    #[serde(default)]
+    pub include_recycle: bool,
+}
+
+impl Default for ImageDedupeParams {
+    fn default() -> Self {
+        Self {
+            scope_path: None,
+            min_size: 0,
+            hash_type: ImageHashType::PHash,
+            hash_bits: default_image_hash_bits(),
+            similarity_pct: default_image_similarity_pct(),
+            flag_corrupt_jpeg: true,
+            ignore_eadir: true,
+            include_recycle: false,
+        }
+    }
+}
+
+impl ImageDedupeParams {
+    pub fn effective_hash_bits(&self) -> u16 {
+        normalize_image_hash_bits(self.hash_bits)
+    }
+
+    pub fn effective_similarity_pct(&self) -> f32 {
+        clamp_image_similarity_pct(self.similarity_pct)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSignatureRow {
+    pub path: String,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub kind: String,
+    pub hash_type: String,
+    pub hash_bits: u16,
+    pub signature_blob: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub codec: Option<String>,
+    pub bitrate: Option<u32>,
+    pub exif_fields: u16,
+    pub exif_timestamp: Option<i64>,
+    pub corrupt: bool,
+    pub corrupt_reason: Option<String>,
+}
+
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -583,6 +721,7 @@ pub enum DedupeGroupKind {
     File,
     Folder,
     ArchiveEntry,
+    Image,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -622,7 +761,11 @@ pub struct DuplicateItem {
     pub exif_fields: u16,
     #[serde(default, skip_serializing_if = "is_false")]
     pub corrupt: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "corrupt_reason"
+    )]
     pub defect_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_offset_secs: Option<f64>,
@@ -943,5 +1086,46 @@ mod tests {
         assert!(!reserialized.contains("virtual_archive_entry"));
         assert!(!reserialized.contains("similarity_pct"));
         assert!(!reserialized.contains("warnings"));
+    }
+
+    #[test]
+    fn image_dedupe_params_defaults_aliases_and_clamping() {
+        let defaults = ImageDedupeParams::default();
+        assert_eq!(defaults.hash_type, ImageHashType::PHash);
+        assert_eq!(defaults.hash_bits, 256);
+        assert!((defaults.similarity_pct - 95.0).abs() < f32::EPSILON);
+        assert!(defaults.flag_corrupt_jpeg);
+        assert!(defaults.ignore_eadir);
+        assert!(!defaults.include_recycle);
+
+        let parsed: ImageDedupeParams =
+            serde_json::from_str(r#"{"hash_type":"pHash","hash_bits":32,"similarity_pct":120.0}"#)
+                .unwrap();
+        assert_eq!(parsed.hash_type, ImageHashType::PHash);
+        assert_eq!(parsed.hash_bits, 64);
+        assert!((parsed.similarity_pct - 100.0).abs() < f32::EPSILON);
+
+        for (raw, expected) in [
+            ("\"pHash\"", ImageHashType::PHash),
+            ("\"dHash\"", ImageHashType::DHash),
+            ("\"wHash\"", ImageHashType::WHash),
+            ("\"Haar\"", ImageHashType::Haar),
+            ("\"CNN\"", ImageHashType::Cnn),
+            ("\"p_hash\"", ImageHashType::PHash),
+            ("\"d_hash\"", ImageHashType::DHash),
+            ("\"w_hash\"", ImageHashType::WHash),
+            ("\"haar\"", ImageHashType::Haar),
+            ("\"cnn\"", ImageHashType::Cnn),
+        ] {
+            let ht: ImageHashType = serde_json::from_str(raw).unwrap();
+            assert_eq!(ht, expected);
+        }
+
+        let clamped_low: ImageDedupeParams =
+            serde_json::from_str(r#"{"hash_type":"CNN","hash_bits":512,"similarity_pct":50.0}"#)
+                .unwrap();
+        assert_eq!(clamped_low.hash_type, ImageHashType::Cnn);
+        assert_eq!(clamped_low.hash_bits, 256);
+        assert!((clamped_low.similarity_pct - 85.0).abs() < f32::EPSILON);
     }
 }

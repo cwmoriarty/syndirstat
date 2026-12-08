@@ -4,6 +4,7 @@ pub mod db;
 pub mod dedupe;
 pub mod diff;
 pub mod governor;
+pub mod image_dedupe;
 pub mod io_sched;
 pub mod models;
 pub mod platform;

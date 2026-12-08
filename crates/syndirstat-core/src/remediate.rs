@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::models::{DedupeGroupKind, DuplicateReport, JournalEntry, now_rfc3339, now_unix_secs};
+use crate::models::{
+    DedupeGroupKind, DedupeMode, DuplicateReport, JournalEntry, now_rfc3339, now_unix_secs,
+};
 use crate::platform::{ExtentSummary, PlatformOps};
 use crate::volumes::lexical_clean;
 
@@ -156,10 +158,15 @@ pub struct RemediationOutcome {
 
 #[derive(Debug, Clone)]
 struct RankKey {
+    not_corrupt: bool,
     is_recycled: bool,
     intact: bool,
     is_protected: bool,
     preferred_rank: usize,
+    pixel_area: u64,
+    lossless: bool,
+    exif_fields: u16,
+    effective_time: i64,
     mtime: i64,
     noisy: bool,
     depth: usize,
@@ -176,6 +183,8 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
         if group.items.is_empty() {
             continue;
         }
+        let is_media = matches!(group.mode, DedupeMode::Image | DedupeMode::Video)
+            || group.kind == DedupeGroupKind::Image;
 
         let mut ranked: Vec<(crate::models::DuplicateItem, RankKey)> = group
             .items
@@ -198,11 +207,18 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
                 } else {
                     item.name.clone()
                 };
+                let pixel_area = u64::from(item.width.unwrap_or(0))
+                    .saturating_mul(u64::from(item.height.unwrap_or(0)));
                 let key = RankKey {
+                    not_corrupt: !item.corrupt,
                     is_recycled,
                     intact,
                     is_protected: is_locked,
                     preferred_rank,
+                    pixel_area,
+                    lossless: item.lossless,
+                    exif_fields: item.exif_fields,
+                    effective_time: item.exif_timestamp.unwrap_or(item.mtime),
                     mtime: item.mtime,
                     noisy: is_noisy_filename(&file_name),
                     depth: clean_path.components().count(),
@@ -213,7 +229,7 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
             })
             .collect();
 
-        ranked.sort_by(|(_, a), (_, b)| compare_rank_keys(a, b, policy));
+        ranked.sort_by(|(_, a), (_, b)| compare_rank_keys(a, b, policy, is_media));
 
         group.items = ranked
             .into_iter()
@@ -226,19 +242,36 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
     }
 }
 
-fn compare_rank_keys(a: &RankKey, b: &RankKey, policy: &KeepPolicy) -> std::cmp::Ordering {
-    let time_ord = match policy.time_pref {
-        TimePref::Oldest => a.mtime.cmp(&b.mtime),
-        TimePref::Newest => b.mtime.cmp(&a.mtime),
-    };
-
-    let base = a
-        .is_recycled
-        .cmp(&b.is_recycled)
+fn compare_rank_keys(
+    a: &RankKey,
+    b: &RankKey,
+    policy: &KeepPolicy,
+    is_media: bool,
+) -> std::cmp::Ordering {
+    let base = b
+        .not_corrupt
+        .cmp(&a.not_corrupt)
+        .then_with(|| a.is_recycled.cmp(&b.is_recycled))
         .then_with(|| b.intact.cmp(&a.intact))
         .then_with(|| b.is_protected.cmp(&a.is_protected))
-        .then_with(|| a.preferred_rank.cmp(&b.preferred_rank))
-        .then(time_ord);
+        .then_with(|| a.preferred_rank.cmp(&b.preferred_rank));
+
+    let base = if is_media {
+        let media_time_ord = match policy.time_pref {
+            TimePref::Oldest => a.effective_time.cmp(&b.effective_time),
+            TimePref::Newest => b.effective_time.cmp(&a.effective_time),
+        };
+        base.then_with(|| b.pixel_area.cmp(&a.pixel_area))
+            .then_with(|| b.lossless.cmp(&a.lossless))
+            .then_with(|| b.exif_fields.cmp(&a.exif_fields))
+            .then(media_time_ord)
+    } else {
+        let time_ord = match policy.time_pref {
+            TimePref::Oldest => a.mtime.cmp(&b.mtime),
+            TimePref::Newest => b.mtime.cmp(&a.mtime),
+        };
+        base.then(time_ord)
+    };
 
     if policy.prefer_clean_paths {
         base.then_with(|| a.noisy.cmp(&b.noisy))
@@ -275,6 +308,9 @@ fn check_item_intact(
     kind: DedupeGroupKind,
     expected_size: u64,
 ) -> bool {
+    if item.corrupt {
+        return false;
+    }
     if kind == DedupeGroupKind::ArchiveEntry && item.virtual_archive_entry {
         let container_raw = item
             .archive_container
@@ -296,7 +332,7 @@ fn check_item_intact(
         return false;
     }
     match kind {
-        DedupeGroupKind::File | DedupeGroupKind::ArchiveEntry => {
+        DedupeGroupKind::File | DedupeGroupKind::ArchiveEntry | DedupeGroupKind::Image => {
             meta.is_file() && meta.len() == expected_size
         }
         DedupeGroupKind::Folder => meta.is_dir(),
@@ -3057,5 +3093,70 @@ mod tests {
         assert!(!unpacked_path.exists());
         assert!(archive_path.exists());
         assert!(tmp.path().join("#recycle/photo.bin").exists());
+    }
+
+    #[test]
+    fn media_keep_policy_prefers_intact_resolution_lossless_exif_and_timestamp() {
+        let mut corrupt_huge = make_item("/photos/corrupt_4k.jpg", 5000, 100, false);
+        corrupt_huge.width = Some(3840);
+        corrupt_huge.height = Some(2160);
+        corrupt_huge.lossless = true;
+        corrupt_huge.exif_fields = 50;
+        corrupt_huge.corrupt = true;
+        corrupt_huge.defect_reason = Some("truncated JPEG (missing EOI)".to_string());
+
+        let mut lossy_1080 = make_item("/photos/lossy.jpg", 2000, 100, false);
+        lossy_1080.width = Some(1920);
+        lossy_1080.height = Some(1080);
+        lossy_1080.lossless = false;
+        lossy_1080.exif_fields = 20;
+
+        let mut lossless_1080_poor_exif = make_item("/photos/lossless_b.png", 3000, 100, false);
+        lossless_1080_poor_exif.width = Some(1920);
+        lossless_1080_poor_exif.height = Some(1080);
+        lossless_1080_poor_exif.lossless = true;
+        lossless_1080_poor_exif.exif_fields = 4;
+
+        let mut lossless_1080_rich_exif = make_item("/photos/lossless_a.png", 3200, 200, false);
+        lossless_1080_rich_exif.width = Some(1920);
+        lossless_1080_rich_exif.height = Some(1080);
+        lossless_1080_rich_exif.lossless = true;
+        lossless_1080_rich_exif.exif_fields = 12;
+        lossless_1080_rich_exif.exif_timestamp = Some(50);
+
+        let mut group = make_group(
+            "img-1",
+            DedupeGroupKind::Image,
+            vec![
+                corrupt_huge,
+                lossy_1080,
+                lossless_1080_poor_exif,
+                lossless_1080_rich_exif,
+            ],
+        );
+        group.mode = DedupeMode::Image;
+        let mut report = DuplicateReport {
+            mode: DedupeMode::Image,
+            groups: vec![group],
+            ..Default::default()
+        };
+
+        apply_keep_policy(&mut report, &KeepPolicy::default());
+        let order: Vec<&str> = report.groups[0]
+            .items
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "/photos/lossless_a.png",
+                "/photos/lossless_b.png",
+                "/photos/lossy.jpg",
+                "/photos/corrupt_4k.jpg",
+            ]
+        );
+        assert!(report.groups[0].items[0].is_keeper);
+        assert!(!report.groups[0].items[3].is_keeper);
     }
 }
