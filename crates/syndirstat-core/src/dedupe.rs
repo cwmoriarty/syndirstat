@@ -228,6 +228,7 @@ pub fn find_exact_duplicates(
                 params.hash_algo,
                 params.xattr_cache,
                 db,
+                &mut pending_db_rows,
             ) {
                 cached_hits.push((f.node_id, digest));
             } else {
@@ -503,6 +504,7 @@ pub fn find_exact_duplicates(
                         params.hash_algo,
                         params.xattr_cache,
                         db,
+                        &mut pending_db_rows,
                     )
                 {
                     file_digests.insert(fid, digest);
@@ -1216,13 +1218,17 @@ fn emit_cancelled(
     });
 }
 
-pub(crate) fn collect_scoped_files(
+pub(crate) fn collect_matching_files<F>(
     tree: &ScanTree,
     scan_root: &Path,
     scope_path: Option<&str>,
     ignore_eadir: bool,
     include_recycle: bool,
-) -> Vec<FileEntry> {
+    mut predicate: F,
+) -> (usize, Vec<FileEntry>)
+where
+    F: FnMut(&[u8], u64) -> bool,
+{
     let params = ExactDedupeParams {
         scope_path: scope_path.map(str::to_string),
         ignore_eadir,
@@ -1232,9 +1238,86 @@ pub(crate) fn collect_scoped_files(
     let Some((scope_id, resolved_path, initial_in_recycle)) =
         resolve_scope(tree, scan_root, &params)
     else {
-        return Vec::new();
+        return (0, Vec::new());
     };
-    collect_scope_tree(tree, scope_id, &resolved_path, initial_in_recycle, &params).files
+
+    let mut examined = 0usize;
+    let mut files = Vec::new();
+    let mut stack = vec![(
+        scope_id,
+        resolved_path,
+        initial_in_recycle || tree.node(scope_id).is_recycle(),
+    )];
+
+    while let Some((dir_id, dir_path, in_recycle)) = stack.pop() {
+        let node = tree.node(dir_id);
+        if !node.is_dir() {
+            continue;
+        }
+        let mut subdirs = Vec::new();
+        for &cid in tree.children(dir_id) {
+            let cnode = tree.node(cid);
+            let cname_bytes = tree.name_bytes(cid);
+            if cnode.is_dir() {
+                if is_eadir_name(cname_bytes) && params.ignore_eadir {
+                    continue;
+                }
+                let mut cpath = dir_path.clone();
+                push_name_bytes(&mut cpath, cname_bytes);
+                if is_excluded_dsm_dir(
+                    cname_bytes,
+                    &cpath,
+                    params.ignore_eadir,
+                    params.include_recycle,
+                ) {
+                    continue;
+                }
+                let c_recycle = in_recycle || cnode.is_recycle() || cname_bytes == b"#recycle";
+                subdirs.push((cid, cpath, c_recycle));
+            } else {
+                if is_volume_root_entry_in_dir(cname_bytes, &dir_path) {
+                    continue;
+                }
+                examined += 1;
+                if predicate(cname_bytes, cnode.size) {
+                    let mut cpath = dir_path.clone();
+                    push_name_bytes(&mut cpath, cname_bytes);
+                    files.push(FileEntry {
+                        node_id: cid,
+                        parent_dir: Some(dir_id),
+                        path: cpath,
+                        name: tree.name_lossy(cid).into_owned(),
+                        scan_size: cnode.size,
+                        allocated: cnode.allocated,
+                        scan_mtime_sec: cnode.mtime,
+                        scan_mtime_nsec: cnode.mtime_nsec,
+                        lstat_dev: tree.dev(cid).unwrap_or(0),
+                        lstat_ino: cnode.ino,
+                        in_recycle,
+                    });
+                }
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    (examined, files)
+}
+
+fn is_volume_root_entry_in_dir(name: &[u8], parent_dir: &Path) -> bool {
+    if name.starts_with(b"@") {
+        let mut comps = parent_dir.components();
+        if matches!(comps.next(), Some(Component::RootDir))
+            && let Some(Component::Normal(vol)) = comps.next()
+            && comps.next().is_none()
+            && is_volume_dir_name(&os_str_bytes(vol))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_scope(
@@ -1831,6 +1914,7 @@ fn empty_digest_for_algo(algo: HashAlgo) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lookup_cached_digest(
     path: &Path,
     size: u64,
@@ -1839,6 +1923,7 @@ pub(crate) fn lookup_cached_digest(
     algo: HashAlgo,
     xattr_cache: bool,
     db: Option<&Database>,
+    pending_db_rows: &mut Vec<CachedHashRow>,
 ) -> Option<String> {
     if let Some(database) = db
         && let Ok(Some(digest)) = database.get_cached_hash(
@@ -1857,15 +1942,18 @@ pub(crate) fn lookup_cached_digest(
         && let Ok(Some(raw)) = xattr::get(path, XATTR_BLAKE3_KEY)
         && let Some(digest) = parse_xattr_blake3(&raw, size, mtime_sec, mtime_nsec)
     {
-        if let Some(database) = db {
-            let _ = database.put_cached_hashes(&[CachedHashRow {
+        if db.is_some() {
+            pending_db_rows.push(CachedHashRow {
                 path: path.to_string_lossy().into_owned(),
                 size,
                 mtime_sec,
                 mtime_nsec,
                 algo: algo.as_str().to_string(),
                 digest: digest.clone(),
-            }]);
+            });
+            if pending_db_rows.len() >= DB_BATCH_SIZE {
+                flush_db_cache(db, pending_db_rows);
+            }
         }
         return Some(digest);
     }

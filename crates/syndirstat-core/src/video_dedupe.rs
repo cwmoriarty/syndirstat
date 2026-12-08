@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::db::Database;
 use crate::dedupe::{
-    ExpectedFileMeta, FileEntry, ReadFailure, collect_scoped_files, compare_file_preference,
+    ExpectedFileMeta, FileEntry, ReadFailure, collect_matching_files, compare_file_preference,
     inspect_cached_extent, verify_file_lstat,
 };
 use crate::image_dedupe::{BitHash, BkTree};
@@ -97,16 +97,49 @@ enum SubprocessError {
 /// Probes bundled and system `ffmpeg`, hardware accelerators (`/dev/dri/renderD128` +
 /// `ffmpeg -hwaccels`), and optional local ONNX model availability.
 pub fn probe_media_capabilities() -> MediaCapabilities {
+    probe_media_capabilities_for(HwAccelMode::Auto)
+}
+
+fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let path_env = std::env::var_os("PATH");
     let fallbacks: Vec<&Path> = FFMPEG_FALLBACK_PATHS.iter().map(Path::new).collect();
 
-    let ffmpeg_path = find_ffmpeg_binary_in(exe_dir.as_deref(), path_env.as_deref(), &fallbacks);
     let onnx_model_available = probe_onnx_model(exe_dir.as_deref());
+    let dri_available = Path::new("/dev/dri/renderD128").exists();
+    let candidates =
+        collect_ffmpeg_candidates_in(exe_dir.as_deref(), path_env.as_deref(), &fallbacks);
 
-    let Some(ff_path) = ffmpeg_path else {
+    let mut first_runnable: Option<(PathBuf, Vec<String>)> = None;
+    let mut selected: Option<(PathBuf, Vec<String>)> = None;
+
+    for cand in candidates {
+        if !is_runnable_ffmpeg(&cand) {
+            continue;
+        }
+        let hwaccels = probe_ffmpeg_hwaccels(&cand);
+        if first_runnable.is_none() {
+            first_runnable = Some((cand.clone(), hwaccels.clone()));
+        }
+        if !dri_available || hwaccel_mode == HwAccelMode::None {
+            selected = Some((cand, hwaccels));
+            break;
+        }
+        let supports_requested = match hwaccel_mode {
+            HwAccelMode::Vaapi => hwaccels.iter().any(|h| h == "vaapi"),
+            HwAccelMode::Qsv => hwaccels.iter().any(|h| h == "qsv"),
+            HwAccelMode::Auto => hwaccels.iter().any(|h| h == "vaapi" || h == "qsv"),
+            HwAccelMode::None => true,
+        };
+        if supports_requested {
+            selected = Some((cand, hwaccels));
+            break;
+        }
+    }
+
+    let Some((ff_path, hwaccels)) = selected.or(first_runnable) else {
         return MediaCapabilities {
             ffmpeg_available: false,
             ffmpeg_path: None,
@@ -117,8 +150,6 @@ pub fn probe_media_capabilities() -> MediaCapabilities {
         };
     };
 
-    let hwaccels = probe_ffmpeg_hwaccels(&ff_path);
-    let dri_available = Path::new("/dev/dri/renderD128").exists();
     let vaapi = dri_available && hwaccels.iter().any(|h| h == "vaapi");
     let qsv = dri_available && hwaccels.iter().any(|h| h == "qsv");
 
@@ -140,41 +171,61 @@ fn probe_onnx_model(exe_dir: Option<&Path>) -> bool {
         candidates.push(dir.join("mobilenet.onnx"));
     }
     candidates.push(PathBuf::from(
-        "/var/packages/syndirstat/target/models/mobilenetv3.onnx",
+        "/var/packages/syn-dirstat/target/models/mobilenetv3.onnx",
     ));
     candidates.into_iter().any(|p| p.is_file())
 }
 
-fn find_ffmpeg_binary_in(
+fn collect_ffmpeg_candidates_in(
     exe_dir: Option<&Path>,
     path_env: Option<&OsStr>,
     fallbacks: &[&Path],
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Some(dir) = exe_dir {
-        for name in ["ffmpeg", "ffmpeg-amd64", "ffmpeg-arm64"] {
-            let cand = dir.join(name);
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
+        out.push(dir.join("ffmpeg"));
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            out.push(dir.join("ffmpeg-amd64"));
+        }
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            out.push(dir.join("ffmpeg-arm64"));
         }
     }
 
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
-            let cand = dir.join("ffmpeg");
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
+            out.push(dir.join("ffmpeg"));
         }
     }
 
     for &fb in fallbacks {
-        if is_executable_file(fb) {
-            return Some(fb.to_path_buf());
-        }
+        out.push(fb.to_path_buf());
     }
+    out
+}
 
-    None
+#[cfg(test)]
+fn find_ffmpeg_binary_in(
+    exe_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+    fallbacks: &[&Path],
+) -> Option<PathBuf> {
+    collect_ffmpeg_candidates_in(exe_dir, path_env, fallbacks)
+        .into_iter()
+        .find(|cand| is_runnable_ffmpeg(cand))
+}
+
+fn is_runnable_ffmpeg(path: &Path) -> bool {
+    if !is_executable_file(path) {
+        return false;
+    }
+    Command::new(path)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
 }
 
 #[cfg(unix)]
@@ -190,7 +241,11 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn probe_ffmpeg_hwaccels(ffmpeg_path: &Path) -> Vec<String> {
     let cancel = AtomicBool::new(false);
-    let args = ["-hide_banner", "-nostdin", "-hwaccels"];
+    let args = [
+        OsStr::new("-hide_banner"),
+        OsStr::new("-nostdin"),
+        OsStr::new("-hwaccels"),
+    ];
     let Ok(out) = run_ffmpeg_bounded(
         ffmpeg_path,
         &args,
@@ -237,7 +292,7 @@ pub fn find_video_duplicates(
     platform: &dyn PlatformOps,
     on_progress: impl Fn(DedupeProgress) + Send + Sync,
 ) -> Result<DuplicateReport, String> {
-    let caps = probe_media_capabilities();
+    let caps = probe_media_capabilities_for(params.hwaccel);
     find_video_duplicates_with_caps(cancel, snap, params, db, platform, &caps, on_progress)
 }
 
@@ -298,14 +353,16 @@ pub(crate) fn find_video_duplicates_with_caps(
     }
 
     let scan_root = lexical_clean(Path::new(&snap.root_path));
-    let scoped_files = collect_scoped_files(
+    let min_size = params.min_size;
+    let (examined, scoped_files) = collect_matching_files(
         &snap.tree,
         &scan_root,
         params.scope_path.as_deref(),
         params.ignore_eadir,
         params.include_recycle,
+        |name_bytes, size| size >= min_size && size > 0 && is_video_name_bytes(name_bytes),
     );
-    report.files_examined = scoped_files.len();
+    report.files_examined = examined;
 
     let mut candidates: Vec<FileEntry> = Vec::new();
     for mut f in scoped_files {
@@ -515,6 +572,7 @@ pub(crate) fn find_video_duplicates_with_caps(
                 "video deduplication cancelled".to_string()
             })?;
 
+        drop(by_path);
         bytes_hashed = bytes_counter.load(Ordering::Relaxed);
         let mut pending_db_rows: Vec<MediaSignatureRow> = Vec::new();
 
@@ -679,6 +737,17 @@ pub(crate) fn find_video_duplicates_with_caps(
         by_dur.sort_by_key(|&idx| processed[idx].meta.duration_ms.unwrap_or(0));
 
         for pos_s in 0..by_dur.len() {
+            if check_cancelled(
+                cancel,
+                "matching",
+                files_hashed as u64,
+                files_hashed as u64,
+                bytes_hashed,
+                &last_pool_mode,
+                &on_progress,
+            ) {
+                return Err("video deduplication cancelled".to_string());
+            }
             let short_idx = by_dur[pos_s];
             let short_dur = processed[short_idx].meta.duration_ms.unwrap_or(0);
             let Some(ref short_sig) = processed[short_idx].sig else {
@@ -687,6 +756,17 @@ pub(crate) fn find_video_duplicates_with_caps(
             let mut best_match: Option<(usize, f32, f32)> = None;
 
             for &long_idx in by_dur.iter().skip(pos_s + 1).rev() {
+                if cancel.load(Ordering::Acquire) {
+                    emit_cancelled(
+                        "matching",
+                        files_hashed as u64,
+                        files_hashed as u64,
+                        bytes_hashed,
+                        &last_pool_mode,
+                        &on_progress,
+                    );
+                    return Err("video deduplication cancelled".to_string());
+                }
                 if uf.find(short_idx) == uf.find(long_idx) {
                     continue;
                 }
@@ -934,12 +1014,12 @@ fn inspect_and_fingerprint_video(
     }
 
     let probe_args = [
-        "-hide_banner",
-        "-nostdin",
-        "-protocol_whitelist",
-        "file",
-        "-i",
-        &file_uri,
+        OsStr::new("-hide_banner"),
+        OsStr::new("-nostdin"),
+        OsStr::new("-protocol_whitelist"),
+        OsStr::new("file"),
+        OsStr::new("-i"),
+        file_uri.as_os_str(),
     ];
     let probe_out = match run_ffmpeg_bounded(
         ffmpeg_path,
@@ -1037,44 +1117,44 @@ fn inspect_and_fingerprint_video(
 
 fn decode_video_keyframes(
     ffmpeg_path: &Path,
-    file_uri: &str,
+    file_uri: &OsStr,
     hwaccel_mode: HwAccelMode,
     caps: &MediaCapabilities,
     cancel: &AtomicBool,
 ) -> Result<Vec<[u8; KEYFRAME_BYTES]>, SubprocessError> {
     let selected_hwaccel = select_hwaccel(hwaccel_mode, caps);
     if let Some(hw) = selected_hwaccel {
-        let mut args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-nostdin".into(),
-            "-protocol_whitelist".into(),
-            "file".into(),
-            "-hwaccel".into(),
-            hw.to_string(),
+        let mut args: Vec<OsString> = vec![
+            OsString::from("-hide_banner"),
+            OsString::from("-nostdin"),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file"),
+            OsString::from("-hwaccel"),
+            OsString::from(hw),
         ];
         if hw == "vaapi" {
-            args.push("-hwaccel_device".into());
-            args.push("/dev/dri/renderD128".into());
+            args.push(OsString::from("-hwaccel_device"));
+            args.push(OsString::from("/dev/dri/renderD128"));
         }
         args.extend([
-            "-skip_frame".into(),
-            "nokey".into(),
-            "-i".into(),
-            file_uri.to_string(),
-            "-an".into(),
-            "-sn".into(),
-            "-dn".into(),
-            "-vf".into(),
-            format!("scale={KEYFRAME_SIDE}:{KEYFRAME_SIDE}"),
-            "-frames:v".into(),
-            MAX_KEYFRAMES.to_string(),
-            "-f".into(),
-            "rawvideo".into(),
-            "-pix_fmt".into(),
-            "gray".into(),
-            "-".into(),
+            OsString::from("-skip_frame"),
+            OsString::from("nokey"),
+            OsString::from("-i"),
+            file_uri.to_os_string(),
+            OsString::from("-an"),
+            OsString::from("-sn"),
+            OsString::from("-dn"),
+            OsString::from("-vf"),
+            OsString::from(format!("scale={KEYFRAME_SIDE}:{KEYFRAME_SIDE}")),
+            OsString::from("-frames:v"),
+            OsString::from(MAX_KEYFRAMES.to_string()),
+            OsString::from("-f"),
+            OsString::from("rawvideo"),
+            OsString::from("-pix_fmt"),
+            OsString::from("gray"),
+            OsString::from("-"),
         ]);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
         if let Ok(out) = run_ffmpeg_bounded(
             ffmpeg_path,
             &arg_refs,
@@ -1095,26 +1175,26 @@ fn decode_video_keyframes(
     let max_frames_str = MAX_KEYFRAMES.to_string();
     let scale_str = format!("scale={KEYFRAME_SIDE}:{KEYFRAME_SIDE}");
     let args = [
-        "-hide_banner",
-        "-nostdin",
-        "-protocol_whitelist",
-        "file",
-        "-skip_frame",
-        "nokey",
-        "-i",
+        OsStr::new("-hide_banner"),
+        OsStr::new("-nostdin"),
+        OsStr::new("-protocol_whitelist"),
+        OsStr::new("file"),
+        OsStr::new("-skip_frame"),
+        OsStr::new("nokey"),
+        OsStr::new("-i"),
         file_uri,
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &scale_str,
-        "-frames:v",
-        &max_frames_str,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "gray",
-        "-",
+        OsStr::new("-an"),
+        OsStr::new("-sn"),
+        OsStr::new("-dn"),
+        OsStr::new("-vf"),
+        OsStr::new(&scale_str),
+        OsStr::new("-frames:v"),
+        OsStr::new(&max_frames_str),
+        OsStr::new("-f"),
+        OsStr::new("rawvideo"),
+        OsStr::new("-pix_fmt"),
+        OsStr::new("gray"),
+        OsStr::new("-"),
     ];
     let out = run_ffmpeg_bounded(
         ffmpeg_path,
@@ -1151,49 +1231,51 @@ fn split_rawvideo_frames(bytes: &[u8]) -> Vec<[u8; KEYFRAME_BYTES]> {
 
 fn extract_audio_chroma(
     ffmpeg_path: &Path,
-    file_uri: &str,
+    file_uri: &OsStr,
     cancel: &AtomicBool,
 ) -> Result<Vec<[f32; 12]>, SubprocessError> {
     let rate_str = AUDIO_SAMPLE_RATE.to_string();
     let max_dur_str = MAX_AUDIO_DECODE_SECS.to_string();
     let args = [
-        "-hide_banner",
-        "-nostdin",
-        "-protocol_whitelist",
-        "file",
-        "-i",
+        OsStr::new("-hide_banner"),
+        OsStr::new("-nostdin"),
+        OsStr::new("-protocol_whitelist"),
+        OsStr::new("file"),
+        OsStr::new("-i"),
         file_uri,
-        "-vn",
-        "-sn",
-        "-dn",
-        "-t",
-        &max_dur_str,
-        "-ac",
-        "1",
-        "-ar",
-        &rate_str,
-        "-f",
-        "s16le",
-        "-",
+        OsStr::new("-vn"),
+        OsStr::new("-sn"),
+        OsStr::new("-dn"),
+        OsStr::new("-t"),
+        OsStr::new(&max_dur_str),
+        OsStr::new("-ac"),
+        OsStr::new("1"),
+        OsStr::new("-ar"),
+        OsStr::new(&rate_str),
+        OsStr::new("-f"),
+        OsStr::new("s16le"),
+        OsStr::new("-"),
     ];
-    let out = run_ffmpeg_bounded(
+    let (_status, frames, _stderr) = run_ffmpeg_streaming_stdout(
         ffmpeg_path,
         &args,
-        MAX_PCM_BYTES,
         MAX_STDERR_BYTES,
         FFMPEG_DECODE_TIMEOUT,
         cancel,
+        |r| {
+            compute_chroma_frames_from_reader(
+                r,
+                AUDIO_SAMPLE_RATE,
+                CHROMA_HOP_SECS,
+                MAX_PCM_BYTES,
+                cancel,
+            )
+        },
     )?;
-    let (chunks, _) = out.stdout.as_chunks::<2>();
-    let pcm: Vec<i16> = chunks.iter().map(|c| i16::from_le_bytes(*c)).collect();
-    Ok(compute_chroma_frames(
-        &pcm,
-        AUDIO_SAMPLE_RATE,
-        CHROMA_HOP_SECS,
-    ))
+    Ok(frames)
 }
 
-fn canonical_file_uri(path: &Path) -> String {
+fn canonical_file_uri(path: &Path) -> OsString {
     let abs = fs::canonicalize(path).unwrap_or_else(|_| {
         if path.is_absolute() {
             lexical_clean(path)
@@ -1203,17 +1285,42 @@ fn canonical_file_uri(path: &Path) -> String {
             lexical_clean(path)
         }
     });
-    format!("file:{}", abs.to_string_lossy())
+    let mut uri = OsString::from("file:");
+    uri.push(abs.as_os_str());
+    uri
 }
 
 fn run_ffmpeg_bounded(
     ffmpeg_path: &Path,
-    args: &[&str],
+    args: &[&OsStr],
     max_stdout: usize,
     max_stderr: usize,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<BoundedOutput, SubprocessError> {
+    let (status, stdout, stderr) =
+        run_ffmpeg_streaming_stdout(ffmpeg_path, args, max_stderr, timeout, cancel, |r| {
+            read_capped(r, max_stdout)
+        })?;
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_ffmpeg_streaming_stdout<T, F>(
+    ffmpeg_path: &Path,
+    args: &[&OsStr],
+    max_stderr: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    stdout_fn: F,
+) -> Result<(ExitStatus, T, Vec<u8>), SubprocessError>
+where
+    T: Default + Send,
+    F: FnOnce(std::process::ChildStdout) -> T + Send,
+{
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -1227,12 +1334,8 @@ fn run_ffmpeg_bounded(
     let deadline = Instant::now() + timeout;
 
     std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || {
-            child_stdout
-                .take()
-                .map(|r| read_capped(r, max_stdout))
-                .unwrap_or_default()
-        });
+        let out_handle =
+            scope.spawn(move || child_stdout.take().map(stdout_fn).unwrap_or_default());
         let err_handle = scope.spawn(move || {
             child_stderr
                 .take()
@@ -1268,13 +1371,9 @@ fn run_ffmpeg_bounded(
             }
         };
 
-        let stdout = out_handle.join().unwrap_or_default();
+        let stdout_val = out_handle.join().unwrap_or_default();
         let stderr = err_handle.join().unwrap_or_default();
-        Ok(BoundedOutput {
-            status,
-            stdout,
-            stderr,
-        })
+        Ok((status, stdout_val, stderr))
     })
 }
 
@@ -1284,6 +1383,15 @@ fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
     loop {
         let remaining = max_bytes.saturating_sub(buf.len());
         if remaining == 0 {
+            // Drain excess bytes to EOF so the child process does not receive SIGPIPE.
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
             break;
         }
         let to_read = remaining.min(chunk.len());
@@ -1682,6 +1790,131 @@ fn slice_ssim_8x8(a: &[u8; SLICE_BYTES], b: &[u8; SLICE_BYTES]) -> f64 {
     if den <= 1e-12 { 1.0 } else { num / den }
 }
 
+fn compute_chroma_window(
+    window: &[i16],
+    sample_rate: u32,
+    hann: &[f64],
+    fft_buf: &mut [(f64, f64)],
+) -> [f32; 12] {
+    let win_len = hann.len();
+    for n in 0..win_len {
+        let sample = window
+            .get(n)
+            .map(|&s| f64::from(s) / 32768.0)
+            .unwrap_or(0.0);
+        fft_buf[n] = (sample * hann[n], 0.0);
+    }
+
+    fft_radix2(fft_buf);
+
+    let mut chroma = [0.0f32; 12];
+    for (k, &(re, im)) in fft_buf.iter().enumerate().take(win_len / 2).skip(1) {
+        let freq = (k as f64) * (sample_rate as f64) / (win_len as f64);
+        if !(60.0..=2500.0).contains(&freq) {
+            continue;
+        }
+        let midi = 12.0 * (freq / 440.0).log2() + 69.0;
+        let pc = (midi.round() as i32).rem_euclid(12) as usize;
+        let power = re * re + im * im;
+        chroma[pc] += power as f32;
+    }
+
+    let norm = chroma.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        for val in &mut chroma {
+            *val /= norm;
+        }
+    }
+    chroma
+}
+
+fn build_hann_window(win_len: usize) -> Vec<f64> {
+    (0..win_len)
+        .map(|n| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * n as f64 / (win_len - 1) as f64).cos()))
+        .collect()
+}
+
+fn compute_chroma_frames_from_reader<R: Read>(
+    mut reader: R,
+    sample_rate: u32,
+    hop_secs: f32,
+    max_pcm_bytes: usize,
+    cancel: &AtomicBool,
+) -> Vec<[f32; 12]> {
+    if sample_rate == 0 || hop_secs <= 0.0 {
+        return Vec::new();
+    }
+
+    let hop_samples = ((hop_secs * sample_rate as f32).round() as usize).max(1);
+    let win_len = CHROMA_WIN_SAMPLES;
+    let hann = build_hann_window(win_len);
+    let mut fft_buf = vec![(0.0f64, 0.0f64); win_len];
+
+    let mut frames = Vec::new();
+    let mut sample_buf: Vec<i16> = Vec::with_capacity(win_len + 8192);
+    let mut odd_byte: Option<u8> = None;
+    let mut bytes_read = 0usize;
+    let mut chunk = [0u8; 16 * 1024];
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let remaining = max_pcm_bytes.saturating_sub(bytes_read);
+        if remaining == 0 {
+            // Drain excess PCM bytes to EOF to avoid SIGPIPE in ffmpeg.
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            break;
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        bytes_read = bytes_read.saturating_add(n);
+
+        let mut slice = &chunk[..n];
+        if let Some(prev) = odd_byte.take()
+            && let Some((&first, rest)) = slice.split_first()
+        {
+            sample_buf.push(i16::from_le_bytes([prev, first]));
+            slice = rest;
+        }
+        let (pairs, rem) = slice.as_chunks::<2>();
+        sample_buf.extend(pairs.iter().map(|c| i16::from_le_bytes(*c)));
+        if let Some(&b) = rem.first() {
+            odd_byte = Some(b);
+        }
+
+        while sample_buf.len() >= win_len {
+            let chroma =
+                compute_chroma_window(&sample_buf[..win_len], sample_rate, &hann, &mut fft_buf);
+            frames.push(chroma);
+            sample_buf.drain(..hop_samples);
+        }
+    }
+
+    if frames.is_empty() && !sample_buf.is_empty() {
+        frames.push(compute_chroma_window(
+            &sample_buf,
+            sample_rate,
+            &hann,
+            &mut fft_buf,
+        ));
+    }
+
+    frames
+}
+
 /// Computes L2-normalized 12-band pitch-class chroma frames over mono `s16le` PCM samples.
 pub fn compute_chroma_frames(pcm_s16le: &[i16], sample_rate: u32, hop_secs: f32) -> Vec<[f32; 12]> {
     if pcm_s16le.is_empty() || sample_rate == 0 || hop_secs <= 0.0 {
@@ -1690,9 +1923,7 @@ pub fn compute_chroma_frames(pcm_s16le: &[i16], sample_rate: u32, hop_secs: f32)
 
     let hop_samples = ((hop_secs * sample_rate as f32).round() as usize).max(1);
     let win_len = CHROMA_WIN_SAMPLES;
-    let hann: Vec<f64> = (0..win_len)
-        .map(|n| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * n as f64 / (win_len - 1) as f64).cos()))
-        .collect();
+    let hann = build_hann_window(win_len);
 
     let frame_count = if pcm_s16le.len() < win_len {
         1
@@ -1705,35 +1936,13 @@ pub fn compute_chroma_frames(pcm_s16le: &[i16], sample_rate: u32, hop_secs: f32)
 
     for f_idx in 0..frame_count {
         let start = f_idx * hop_samples;
-        for n in 0..win_len {
-            let sample = pcm_s16le
-                .get(start + n)
-                .map(|&s| f64::from(s) / 32768.0)
-                .unwrap_or(0.0);
-            fft_buf[n] = (sample * hann[n], 0.0);
-        }
-
-        fft_radix2(&mut fft_buf);
-
-        let mut chroma = [0.0f32; 12];
-        for (k, &(re, im)) in fft_buf.iter().enumerate().take(win_len / 2).skip(1) {
-            let freq = (k as f64) * (sample_rate as f64) / (win_len as f64);
-            if !(60.0..=2500.0).contains(&freq) {
-                continue;
-            }
-            let midi = 12.0 * (freq / 440.0).log2() + 69.0;
-            let pc = (midi.round() as i32).rem_euclid(12) as usize;
-            let power = re * re + im * im;
-            chroma[pc] += power as f32;
-        }
-
-        let norm = chroma.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 1e-12 {
-            for val in &mut chroma {
-                *val /= norm;
-            }
-        }
-        frames.push(chroma);
+        let end = (start + win_len).min(pcm_s16le.len());
+        frames.push(compute_chroma_window(
+            &pcm_s16le[start..end],
+            sample_rate,
+            &hann,
+            &mut fft_buf,
+        ));
     }
 
     frames
@@ -1804,15 +2013,16 @@ pub fn align_chroma_subclip(
         let mut sim_sum = 0.0f32;
         for (i, s_frame) in short_chroma.iter().enumerate() {
             let l_frame = &long_chroma[start + i];
-            let s_norm_sq: f32 = s_frame.iter().map(|v| v * v).sum();
-            let l_norm_sq: f32 = l_frame.iter().map(|v| v * v).sum();
-            let frame_sim = if s_norm_sq <= 1e-12 && l_norm_sq <= 1e-12 {
+            let s_zero = s_frame.iter().map(|v| v * v).sum::<f32>() <= 1e-12;
+            let l_zero = l_frame.iter().map(|v| v * v).sum::<f32>() <= 1e-12;
+            let frame_sim = if s_zero && l_zero {
                 1.0
-            } else if s_norm_sq <= 1e-12 || l_norm_sq <= 1e-12 {
+            } else if s_zero || l_zero {
                 0.0
             } else {
+                // Chroma frames are already L2-normalized to unit length by `compute_chroma_frames`.
                 let dot: f32 = s_frame.iter().zip(l_frame.iter()).map(|(a, b)| a * b).sum();
-                (dot / (s_norm_sq.sqrt() * l_norm_sq.sqrt())).clamp(0.0, 1.0)
+                dot.clamp(0.0, 1.0)
             };
             sim_sum += frame_sim;
         }
@@ -1920,10 +2130,7 @@ fn video_cache_hash_type(cut_ends: bool) -> &'static str {
     }
 }
 
-fn is_video_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
+fn is_video_ext_str(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "mp4"
@@ -1946,6 +2153,23 @@ fn is_video_extension(path: &Path) -> bool {
             | "asf"
             | "rmvb"
     )
+}
+
+fn is_video_name_bytes(name_bytes: &[u8]) -> bool {
+    let Some(dot) = name_bytes.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let Ok(ext) = std::str::from_utf8(&name_bytes[dot + 1..]) else {
+        return false;
+    };
+    is_video_ext_str(ext)
+}
+
+fn is_video_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    is_video_ext_str(ext)
 }
 
 fn path_has_dsm_internal(path: &Path) -> bool {
@@ -2246,7 +2470,27 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'file:/volume1/media/clip.mp4':
         make_exec(&exe_amd64);
         let found_exe_arch =
             find_ffmpeg_binary_in(Some(&exe_dir), Some(path_dir.as_os_str()), &[&fb_bin]);
-        assert_eq!(found_exe_arch.as_deref(), Some(exe_amd64.as_path()));
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(found_exe_arch.as_deref(), Some(exe_amd64.as_path()));
+        } else {
+            assert_eq!(found_exe_arch.as_deref(), Some(path_bin.as_path()));
+        }
+
+        // Unrunnable binary in exe_dir must be skipped in favor of runnable PATH ffmpeg.
+        let bad_exe = exe_dir.join("ffmpeg");
+        fs::write(&bad_exe, b"#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bad_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let skipped_bad =
+            find_ffmpeg_binary_in(Some(&exe_dir), Some(path_dir.as_os_str()), &[&fb_bin]);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(skipped_bad.as_deref(), Some(exe_amd64.as_path()));
+        } else {
+            assert_eq!(skipped_bad.as_deref(), Some(path_bin.as_path()));
+        }
 
         let exe_bin = exe_dir.join("ffmpeg");
         make_exec(&exe_bin);

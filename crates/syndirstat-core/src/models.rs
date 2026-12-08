@@ -509,7 +509,7 @@ fn default_nested_depth() -> u8 {
 }
 
 fn default_max_archive_ram_mb() -> u64 {
-    256
+    64
 }
 
 fn deserialize_clamped_nested_depth<'de, D>(deserializer: D) -> Result<u8, D::Error>
@@ -517,6 +517,13 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(u8::deserialize(deserializer)?.min(3))
+}
+
+fn deserialize_clamped_max_archive_ram_mb<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u64::deserialize(deserializer)?.clamp(1, 512))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,7 +540,10 @@ pub struct ArchiveDedupeParams {
         deserialize_with = "deserialize_clamped_nested_depth"
     )]
     pub nested_depth: u8,
-    #[serde(default = "default_max_archive_ram_mb")]
+    #[serde(
+        default = "default_max_archive_ram_mb",
+        deserialize_with = "deserialize_clamped_max_archive_ram_mb"
+    )]
     pub max_archive_ram_mb: u64,
     #[serde(default = "default_true")]
     pub ignore_eadir: bool,
@@ -558,6 +568,10 @@ impl Default for ArchiveDedupeParams {
 impl ArchiveDedupeParams {
     pub fn effective_nested_depth(&self) -> u8 {
         self.nested_depth.min(3)
+    }
+
+    pub fn effective_max_archive_ram_mb(&self) -> u64 {
+        self.max_archive_ram_mb.clamp(1, 512)
     }
 }
 
@@ -1187,16 +1201,24 @@ mod tests {
         assert_eq!(defaults.min_size, 65_536);
         assert_eq!(defaults.archive_mode, ArchiveMode::HeaderCrcXray);
         assert_eq!(defaults.nested_depth, 1);
-        assert_eq!(defaults.max_archive_ram_mb, 256);
+        assert_eq!(defaults.max_archive_ram_mb, 64);
         assert!(defaults.ignore_eadir);
         assert!(!defaults.include_recycle);
 
-        let raw = br#"{"nested_depth": 9, "archive_mode": "deep_stream"}"#;
+        let raw =
+            br#"{"nested_depth": 9, "archive_mode": "deep_stream", "max_archive_ram_mb": 4096}"#;
         let parsed: ArchiveDedupeParams = serde_json::from_slice(raw).unwrap();
         assert_eq!(parsed.nested_depth, 3);
         assert_eq!(parsed.effective_nested_depth(), 3);
+        assert_eq!(parsed.max_archive_ram_mb, 512);
+        assert_eq!(parsed.effective_max_archive_ram_mb(), 512);
         assert_eq!(parsed.archive_mode, ArchiveMode::DeepStream);
         assert_eq!(parsed.min_size, 65_536);
+
+        let zero_ram: ArchiveDedupeParams =
+            serde_json::from_slice(br#"{"max_archive_ram_mb": 0}"#).unwrap();
+        assert_eq!(zero_ram.max_archive_ram_mb, 1);
+        assert_eq!(zero_ram.effective_max_archive_ram_mb(), 1);
     }
 
     #[test]

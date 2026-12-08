@@ -12,7 +12,7 @@ use image::{DynamicImage, RgbImage};
 
 use crate::db::Database;
 use crate::dedupe::{
-    ExpectedFileMeta, FileEntry, ReadFailure, collect_scoped_files, compare_file_preference,
+    ExpectedFileMeta, FileEntry, ReadFailure, collect_matching_files, compare_file_preference,
     fstat_matches, inspect_cached_extent, verify_file_lstat,
 };
 use crate::io_sched::{Cancelled, IoScheduler, ScheduledFile};
@@ -45,18 +45,35 @@ enum ImageCodecKind {
 }
 
 impl ImageCodecKind {
-    fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "jpg" | "jpeg" => Some(Self::Jpeg),
-            "png" => Some(Self::Png),
-            "webp" => Some(Self::Webp),
-            "gif" => Some(Self::Gif),
-            "bmp" => Some(Self::Bmp),
-            "tif" | "tiff" => Some(Self::Tiff),
-            "ico" => Some(Self::Ico),
-            _ => None,
+    fn from_name_bytes(name_bytes: &[u8]) -> Option<Self> {
+        let dot = name_bytes.iter().rposition(|&b| b == b'.')?;
+        let ext = std::str::from_utf8(&name_bytes[dot + 1..]).ok()?;
+        Self::from_ext_str(ext)
+    }
+
+    fn from_ext_str(ext: &str) -> Option<Self> {
+        if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+            Some(Self::Jpeg)
+        } else if ext.eq_ignore_ascii_case("png") {
+            Some(Self::Png)
+        } else if ext.eq_ignore_ascii_case("webp") {
+            Some(Self::Webp)
+        } else if ext.eq_ignore_ascii_case("gif") {
+            Some(Self::Gif)
+        } else if ext.eq_ignore_ascii_case("bmp") {
+            Some(Self::Bmp)
+        } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+            Some(Self::Tiff)
+        } else if ext.eq_ignore_ascii_case("ico") {
+            Some(Self::Ico)
+        } else {
+            None
         }
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        Self::from_ext_str(ext)
     }
 
     fn as_str(self) -> &'static str {
@@ -649,14 +666,21 @@ pub fn find_image_duplicates(
     }
 
     let scan_root = lexical_clean(Path::new(&snap.root_path));
-    let scoped_files = collect_scoped_files(
+    let min_size = params.min_size;
+    let (examined, scoped_files) = collect_matching_files(
         &snap.tree,
         &scan_root,
         params.scope_path.as_deref(),
         params.ignore_eadir,
         params.include_recycle,
+        |name_bytes, size| {
+            size >= min_size
+                && size > 0
+                && size <= MAX_IMAGE_READ_BYTES
+                && ImageCodecKind::from_name_bytes(name_bytes).is_some()
+        },
     );
-    report.files_examined = scoped_files.len();
+    report.files_examined = examined;
 
     let mut candidate_images: Vec<(FileEntry, ImageCodecKind)> = Vec::new();
     for mut f in scoped_files {
@@ -861,6 +885,7 @@ pub fn find_image_duplicates(
                 "image deduplication cancelled".to_string()
             })?;
 
+        drop(by_path);
         bytes_hashed = bytes_counter.load(Ordering::Relaxed);
         let mut pending_db_rows: Vec<MediaSignatureRow> = Vec::new();
 
@@ -984,7 +1009,13 @@ pub fn find_image_duplicates(
                 if let Some(ParsedSignature::Bit(ref bh)) = processed[idx].signature {
                     let hits = tree.query(bh, max_hamming);
                     for (other_idx, dist) in hits {
-                        if verify_thumbnail_pair(&processed[idx], &processed[other_idx], min_ssim) {
+                        if uf.find(idx) != uf.find(other_idx)
+                            && verify_thumbnail_pair(
+                                &processed[idx],
+                                &processed[other_idx],
+                                min_ssim,
+                            )
+                        {
                             let sim = (1.0 - (dist as f32 / f32::from(effective_bits))) * 100.0;
                             let key = ordered_pair(idx, other_idx);
                             pair_sims.insert(key, sim.clamp(0.0, 100.0));
@@ -997,23 +1028,32 @@ pub fn find_image_duplicates(
         }
         ImageHashType::Haar => {
             let max_dist = ((100.0 - effective_sim) / 100.0).clamp(0.0, 1.0);
-            let items: Vec<(usize, HaarSignature)> = hashable_indices
+            let haar_indices: Vec<usize> = hashable_indices
                 .iter()
-                .filter_map(|&idx| match &processed[idx].signature {
-                    Some(ParsedSignature::Haar(h)) => Some((idx, (**h).clone())),
-                    _ => None,
-                })
+                .copied()
+                .filter(|&idx| matches!(processed[idx].signature, Some(ParsedSignature::Haar(_))))
                 .collect();
-            let vp = VpTree::build(items.clone(), &|a, b| a.metric_distance(b));
-            for (idx, sig) in &items {
-                let hits = vp.query(sig, max_dist, &|a, b| a.metric_distance(b));
+            let vp_items: Vec<(usize, usize)> =
+                haar_indices.iter().map(|&idx| (idx, idx)).collect();
+            let haar_dist = |a: &usize, b: &usize| -> f32 {
+                match (&processed[*a].signature, &processed[*b].signature) {
+                    (Some(ParsedSignature::Haar(ha)), Some(ParsedSignature::Haar(hb))) => {
+                        ha.metric_distance(hb)
+                    }
+                    _ => f32::INFINITY,
+                }
+            };
+            let vp = VpTree::build(vp_items, &haar_dist);
+            for &idx in &haar_indices {
+                let hits = vp.query(&idx, max_dist, &haar_dist);
                 for (other_idx, dist) in hits {
-                    if *idx < other_idx
-                        && verify_thumbnail_pair(&processed[*idx], &processed[other_idx], min_ssim)
+                    if idx < other_idx
+                        && uf.find(idx) != uf.find(other_idx)
+                        && verify_thumbnail_pair(&processed[idx], &processed[other_idx], min_ssim)
                     {
                         let sim = ((1.0 - dist) * 100.0).clamp(0.0, 100.0);
-                        pair_sims.insert((*idx, other_idx), sim);
-                        uf.union(*idx, other_idx);
+                        pair_sims.insert((idx, other_idx), sim);
+                        uf.union(idx, other_idx);
                     }
                 }
             }
@@ -1021,23 +1061,31 @@ pub fn find_image_duplicates(
         ImageHashType::Cnn => {
             let min_cos = (effective_sim / 100.0).clamp(0.0, 1.0);
             let max_euclid = (2.0 * (1.0 - min_cos)).max(0.0).sqrt();
-            let items: Vec<(usize, Vec<f32>)> = hashable_indices
+            let cnn_indices: Vec<usize> = hashable_indices
                 .iter()
-                .filter_map(|&idx| match &processed[idx].signature {
-                    Some(ParsedSignature::Cnn(v)) => Some((idx, v.clone())),
-                    _ => None,
-                })
+                .copied()
+                .filter(|&idx| matches!(processed[idx].signature, Some(ParsedSignature::Cnn(_))))
                 .collect();
-            let vp = VpTree::build(items.clone(), &l2_distance);
-            for (idx, sig) in &items {
-                let hits = vp.query(sig, max_euclid, &l2_distance);
+            let vp_items: Vec<(usize, usize)> = cnn_indices.iter().map(|&idx| (idx, idx)).collect();
+            let cnn_dist = |a: &usize, b: &usize| -> f32 {
+                match (&processed[*a].signature, &processed[*b].signature) {
+                    (Some(ParsedSignature::Cnn(va)), Some(ParsedSignature::Cnn(vb))) => {
+                        l2_distance(va, vb)
+                    }
+                    _ => f32::INFINITY,
+                }
+            };
+            let vp = VpTree::build(vp_items, &cnn_dist);
+            for &idx in &cnn_indices {
+                let hits = vp.query(&idx, max_euclid, &cnn_dist);
                 for (other_idx, dist) in hits {
-                    if *idx < other_idx
-                        && verify_thumbnail_pair(&processed[*idx], &processed[other_idx], min_ssim)
+                    if idx < other_idx
+                        && uf.find(idx) != uf.find(other_idx)
+                        && verify_thumbnail_pair(&processed[idx], &processed[other_idx], min_ssim)
                     {
                         let cos_sim = (1.0 - (dist * dist) / 2.0).clamp(0.0, 1.0);
-                        pair_sims.insert((*idx, other_idx), cos_sim * 100.0);
-                        uf.union(*idx, other_idx);
+                        pair_sims.insert((idx, other_idx), cos_sim * 100.0);
+                        uf.union(idx, other_idx);
                     }
                 }
             }
@@ -1295,7 +1343,7 @@ fn read_and_fingerprint_image(
     let mut thumb = [0u8; THUMB_BYTES];
     thumb.copy_from_slice(thumb_img.as_raw());
 
-    let signature = compute_image_signature(&img, hash_type, hash_bits);
+    let signature = compute_image_signature(&img, &thumb, hash_type, hash_bits);
     let lossless = codec.is_lossless_by_format(Some(&bytes));
 
     Ok(Some(ProcessedImage {
@@ -1326,6 +1374,27 @@ fn inspect_jpeg_header_and_eoi(bytes: &[u8]) -> Option<String> {
     None
 }
 
+fn decode_bytes_with_limits(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+) -> Result<DynamicImage, image::ImageError> {
+    const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    let mut reader = match format {
+        Some(fmt) => {
+            let mut r = image::ImageReader::new(Cursor::new(bytes));
+            r.set_format(fmt);
+            r
+        }
+        None => image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(image::ImageError::IoError)?,
+    };
+    reader.limits(limits);
+    reader.decode()
+}
+
 fn decode_image_with_fallback(
     bytes: &[u8],
     codec: ImageCodecKind,
@@ -1340,7 +1409,7 @@ fn decode_image_with_fallback(
         ImageCodecKind::Tiff => image::ImageFormat::Tiff,
         ImageCodecKind::Ico => image::ImageFormat::Ico,
     };
-    if let Ok(img) = image::load_from_memory_with_format(bytes, format) {
+    if let Ok(img) = decode_bytes_with_limits(bytes, Some(format)) {
         return Ok(img);
     }
     // For truncated JPEGs missing EOI, append EOI to a temporary buffer so perceptual
@@ -1354,11 +1423,11 @@ fn decode_image_with_fallback(
         let mut patched = Vec::with_capacity(bytes.len() + 2);
         patched.extend_from_slice(bytes);
         patched.extend_from_slice(&[0xFF, 0xD9]);
-        if let Ok(img) = image::load_from_memory_with_format(&patched, format) {
+        if let Ok(img) = decode_bytes_with_limits(&patched, Some(format)) {
             return Ok(img);
         }
     }
-    image::load_from_memory(bytes).map_err(|_| "decode error".to_string())
+    decode_bytes_with_limits(bytes, None).map_err(|_| "decode error".to_string())
 }
 
 fn has_extreme_jpeg_blockiness(img: &DynamicImage) -> bool {
@@ -1527,11 +1596,12 @@ pub fn render_oriented_image_preview(
 
 fn compute_image_signature(
     img: &DynamicImage,
+    thumb_luma32: &[u8; THUMB_BYTES],
     hash_type: ImageHashType,
     hash_bits: u16,
 ) -> ParsedSignature {
     match hash_type {
-        ImageHashType::PHash => ParsedSignature::Bit(compute_phash(img, hash_bits)),
+        ImageHashType::PHash => ParsedSignature::Bit(compute_phash(thumb_luma32, hash_bits)),
         ImageHashType::DHash => ParsedSignature::Bit(compute_dhash(img, hash_bits)),
         ImageHashType::WHash => ParsedSignature::Bit(compute_whash(img, hash_bits)),
         ImageHashType::Haar => ParsedSignature::Haar(Box::new(compute_haar_signature(img))),
@@ -1539,15 +1609,12 @@ fn compute_image_signature(
     }
 }
 
-fn compute_phash(img: &DynamicImage, bits: u16) -> BitHash {
+fn compute_phash(thumb_luma32: &[u8; THUMB_BYTES], bits: u16) -> BitHash {
     const N: usize = 32;
-    let gray = img
-        .resize_exact(N as u32, N as u32, FilterType::Lanczos3)
-        .to_luma8();
     let mut matrix = [[0.0f64; N]; N];
     for (y, row) in matrix.iter_mut().enumerate() {
         for (x, slot) in row.iter_mut().enumerate() {
-            *slot = f64::from(gray.get_pixel(x as u32, y as u32).0[0]);
+            *slot = f64::from(thumb_luma32[y * N + x]);
         }
     }
 

@@ -7,10 +7,12 @@ use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 use std::ffi::OsString;
 #[cfg(unix)]
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(all(unix, any(target_os = "linux", test)))]
+use std::os::unix::ffi::OsStringExt;
 
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +164,7 @@ pub fn is_network_fstype_name(fs_type: &str) -> bool {
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn unescape_proc_mount_field(raw: &str) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -182,6 +185,7 @@ fn unescape_proc_mount_field(raw: &str) -> Vec<u8> {
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn path_from_escaped_field(raw: &str) -> PathBuf {
     let decoded = unescape_proc_mount_field(raw);
     #[cfg(unix)]
@@ -194,6 +198,7 @@ fn path_from_escaped_field(raw: &str) -> PathBuf {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_mounts(contents: &str) -> HashMap<PathBuf, MountEntry> {
     let mut map = HashMap::new();
     for line in contents.lines() {
@@ -443,7 +448,9 @@ fn real_pool_for_dev(dev: u64, path: &Path) -> PoolInfo {
     let is_rotational = if maj > 0 && sysfs_dir.exists() {
         sysfs_block_is_rotational(&sysfs_dir)
     } else {
-        false
+        // When major == 0 (e.g. unresolved Btrfs subvolume) or sysfs is absent,
+        // default to conservative rotational single-reader scheduling.
+        maj == 0
     };
 
     PoolInfo {

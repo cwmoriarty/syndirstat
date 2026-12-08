@@ -263,6 +263,25 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
                 item
             })
             .collect();
+
+        if media_kind != MediaRankKind::None && !group.items.is_empty() {
+            let group_sim_is_100 = group
+                .similarity_pct
+                .is_some_and(|s| (s - 100.0).abs() <= f32::EPSILON);
+            group.items[0].similarity_pct = Some(100.0);
+            for item in group.items.iter_mut().skip(1) {
+                let stale_hundred = item.similarity_pct == Some(100.0) && !group_sim_is_100;
+                if item.similarity_pct.is_none() || stale_hundred {
+                    item.similarity_pct = group.similarity_pct;
+                }
+            }
+            group.size = group.items[0].size;
+            group.reclaimable_bytes = group.items.iter().skip(1).map(|i| i.size).sum();
+        }
+    }
+
+    if matches!(report.mode, DedupeMode::Image | DedupeMode::Video) && !report.groups.is_empty() {
+        report.reclaimable_bytes = report.groups.iter().map(|g| g.reclaimable_bytes).sum();
     }
 }
 
@@ -420,7 +439,8 @@ fn contains_word_copy(bytes: &[u8]) -> bool {
 }
 
 fn is_volume_dir_name(name: &[u8]) -> bool {
-    let Some(rest) = name.strip_prefix(b"volume") else {
+    let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    let Some(rest) = lower.strip_prefix(b"volume") else {
         return false;
     };
     if rest.is_empty() {
@@ -430,8 +450,8 @@ fn is_volume_dir_name(name: &[u8]) -> bool {
         return true;
     }
     if let Some(r) = rest
-        .strip_prefix(b"USB")
-        .or_else(|| rest.strip_prefix(b"SATA"))
+        .strip_prefix(b"usb")
+        .or_else(|| rest.strip_prefix(b"sata"))
     {
         return !r.is_empty() && r.iter().all(|b| b.is_ascii_digit());
     }
@@ -444,16 +464,16 @@ fn path_has_forbidden_dsm_components(path: &Path) -> bool {
         let Component::Normal(os_name) = comp else {
             continue;
         };
-        let name = os_name.to_string_lossy();
+        let lower = os_name.to_string_lossy().to_ascii_lowercase();
         if matches!(
-            name.as_ref(),
+            lower.as_str(),
             "@docker"
                 | "@synologydrive"
                 | "@appstore"
                 | "@appdata"
                 | "@database"
-                | "@ActiveBackup"
-                | "@iSCSI"
+                | "@activebackup"
+                | "@iscsi"
                 | "@sharesnap"
                 | "#snapshot"
         ) {
@@ -461,7 +481,7 @@ fn path_has_forbidden_dsm_components(path: &Path) -> bool {
         }
         if idx >= 1
             && matches!(comps[idx - 1], Component::RootDir)
-            && is_volume_dir_name(name.as_bytes())
+            && is_volume_dir_name(lower.as_bytes())
             && let Some(Component::Normal(next_os)) = comps.get(idx + 1)
             && next_os.to_string_lossy().starts_with('@')
         {
@@ -503,10 +523,123 @@ fn meta_ino(_meta: &fs::Metadata) -> u64 {
     0
 }
 
+#[cfg(unix)]
+fn meta_nlink(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn meta_nlink(_meta: &fs::Metadata) -> u64 {
+    2
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_symlink(_path: &Path) -> bool {
+    false
+}
+
+fn has_symlink_ancestor(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() && !is_macos_system_root_symlink(&cur) {
+                            return true;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_protected_root_target(
+    clean_target: &Path,
+    scan_root: &str,
+    verb: &str,
+) -> Result<(), String> {
+    let comps: Vec<Component<'_>> = clean_target.components().collect();
+    if clean_target == Path::new("/")
+        || (comps.len() <= 1 && matches!(comps.first(), Some(Component::RootDir)))
+    {
+        return Err(format!(
+            "refusing to {verb} filesystem root: {}",
+            clean_target.display()
+        ));
+    }
+    if comps.len() == 2
+        && matches!(comps[0], Component::RootDir)
+        && let Component::Normal(vol) = comps[1]
+        && is_volume_dir_name(vol.to_string_lossy().as_bytes())
+    {
+        return Err(format!(
+            "refusing to {verb} volume root: {}",
+            clean_target.display()
+        ));
+    }
+    if comps.len() == 3
+        && matches!(comps[0], Component::RootDir)
+        && let Component::Normal(vol) = comps[1]
+        && is_volume_dir_name(vol.to_string_lossy().as_bytes())
+    {
+        return Err(format!(
+            "refusing to {verb} DSM shared folder root: {}",
+            clean_target.display()
+        ));
+    }
+    if !scan_root.trim().is_empty() {
+        let clean_root = lexical_clean(Path::new(scan_root));
+        if clean_target == clean_root {
+            return Err(format!(
+                "refusing to {verb} scan root itself: {}",
+                clean_target.display()
+            ));
+        }
+        if let (Ok(ct), Ok(cr)) = (
+            fs::canonicalize(clean_target),
+            fs::canonicalize(&clean_root),
+        ) && ct == cr
+        {
+            return Err(format!(
+                "refusing to {verb} scan root itself: {}",
+                clean_target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct ValidatedKeeper {
     clean_path: PathBuf,
+    canonical_path: PathBuf,
     meta: fs::Metadata,
-    is_virtual: bool,
+    virtual_entry: Option<(String, u64)>,
+}
+
+impl ValidatedKeeper {
+    fn is_virtual(&self) -> bool {
+        self.virtual_entry.is_some()
+    }
 }
 
 /// Validates request-level invariants shared by `plan_remediation` and `execute_remediation`.
@@ -525,6 +658,12 @@ fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<Validated
         let clean_keeper = lexical_clean(Path::new(&op.keeper_path));
         match fs::symlink_metadata(&clean_keeper) {
             Ok(keeper_meta) => {
+                if has_symlink_ancestor(&clean_keeper) {
+                    return Err(format!(
+                        "refusing keeper path with symlinked ancestor directory: {}",
+                        clean_keeper.display()
+                    ));
+                }
                 if keeper_meta.file_type().is_symlink() {
                     return Err(format!(
                         "refusing symlink keeper path: {}",
@@ -537,16 +676,25 @@ fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<Validated
                         clean_keeper.display()
                     ));
                 }
+                let canonical_path =
+                    fs::canonicalize(&clean_keeper).unwrap_or_else(|_| clean_keeper.clone());
                 keepers.push(ValidatedKeeper {
                     clean_path: clean_keeper,
+                    canonical_path,
                     meta: keeper_meta,
-                    is_virtual: false,
+                    virtual_entry: None,
                 });
             }
             Err(orig_err) => {
-                if let Some((container_raw, _entry)) = op.keeper_path.split_once("::")
+                if let Some((container_raw, entry_name)) = op.keeper_path.split_once("::")
                     && !container_raw.trim().is_empty()
                 {
+                    if entry_name.trim().is_empty() {
+                        return Err(format!(
+                            "virtual archive keeper missing entry name: {}",
+                            op.keeper_path
+                        ));
+                    }
                     if is_dsm_forbidden_path(container_raw) {
                         return Err(format!(
                             "refusing protected DSM system/snapshot keeper path: {}",
@@ -554,6 +702,18 @@ fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<Validated
                         ));
                     }
                     let clean_container = lexical_clean(Path::new(container_raw));
+                    if !crate::archive::is_archive_extension(&clean_container) {
+                        return Err(format!(
+                            "virtual keeper container does not have a supported archive extension: {}",
+                            clean_container.display()
+                        ));
+                    }
+                    if has_symlink_ancestor(&clean_container) {
+                        return Err(format!(
+                            "refusing keeper archive container with symlinked ancestor directory: {}",
+                            clean_container.display()
+                        ));
+                    }
                     let container_meta = fs::symlink_metadata(&clean_container).map_err(|e| {
                         format!("keeper path unavailable ({}): {e}", clean_keeper.display())
                     })?;
@@ -569,10 +729,15 @@ fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<Validated
                             clean_container.display()
                         ));
                     }
+                    let (entry_size, _entry_crc) =
+                        crate::archive::lookup_archive_entry(&clean_container, entry_name)?;
+                    let canonical_path = fs::canonicalize(&clean_container)
+                        .unwrap_or_else(|_| clean_container.clone());
                     keepers.push(ValidatedKeeper {
                         clean_path: clean_container,
+                        canonical_path,
                         meta: container_meta,
-                        is_virtual: true,
+                        virtual_entry: Some((entry_name.to_string(), entry_size)),
                     });
                 } else {
                     return Err(format!(
@@ -585,7 +750,7 @@ fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<Validated
     }
 
     let mut seen_targets = HashSet::new();
-    for op in &req.operations {
+    for (op, op_keeper) in req.operations.iter().zip(keepers.iter()) {
         for target in &op.target_paths {
             if target.trim().is_empty() {
                 return Err(format!("group {} contains empty target path", op.group_id));
@@ -601,32 +766,63 @@ fn validate_request_operations(req: &RemediationRequest) -> Result<Vec<Validated
                 ));
             }
             let clean_target = lexical_clean(Path::new(target));
-            if !seen_targets.insert(clean_target.clone()) {
+            if has_symlink_ancestor(&clean_target) {
+                return Err(format!(
+                    "refusing target path with symlinked ancestor directory: {}",
+                    clean_target.display()
+                ));
+            }
+            if req.action == RemediationAction::Delete {
+                check_protected_root_target(&clean_target, &req.scan_root, "delete")?;
+            }
+            let canon_target =
+                fs::canonicalize(&clean_target).unwrap_or_else(|_| clean_target.clone());
+            if !seen_targets.insert(canon_target.clone()) {
                 return Err(format!(
                     "duplicate target path across operations: {}",
                     clean_target.display()
                 ));
             }
             for keeper in &keepers {
-                let clean_keeper = &keeper.clean_path;
-                if clean_target == *clean_keeper {
+                let canon_keeper = &keeper.canonical_path;
+                if canon_target == *canon_keeper {
                     return Err(format!(
                         "target_paths must not include keeper_path ({})",
-                        clean_keeper.display()
+                        keeper.clean_path.display()
                     ));
                 }
-                if clean_keeper.starts_with(&clean_target) {
+                if canon_keeper.starts_with(&canon_target) {
                     return Err(format!(
                         "target path {} is an ancestor of keeper_path {}",
                         clean_target.display(),
-                        clean_keeper.display()
+                        keeper.clean_path.display()
                     ));
                 }
-                if clean_target.starts_with(clean_keeper) {
+                if canon_target.starts_with(canon_keeper) {
                     return Err(format!(
                         "target path {} is nested inside keeper_path {}",
                         clean_target.display(),
-                        clean_keeper.display()
+                        keeper.clean_path.display()
+                    ));
+                }
+            }
+            if matches!(
+                req.action,
+                RemediationAction::Delete | RemediationAction::Recycle
+            ) && !op_keeper.is_virtual()
+                && let Ok(t_meta) = fs::symlink_metadata(&clean_target)
+                && !t_meta.file_type().is_symlink()
+                && !t_meta.is_dir()
+            {
+                let same_ino = meta_dev(&op_keeper.meta) == meta_dev(&t_meta)
+                    && meta_ino(&op_keeper.meta) == meta_ino(&t_meta)
+                    && meta_ino(&op_keeper.meta) != 0;
+                if same_ino && (meta_nlink(&t_meta) <= 1 || meta_nlink(&op_keeper.meta) <= 1) {
+                    return Err(format!(
+                        "refusing to {}: target {} shares sole inode (nlink <= 1) with keeper {}",
+                        req.action.as_str(),
+                        clean_target.display(),
+                        op_keeper.clean_path.display()
                     ));
                 }
             }
@@ -865,7 +1061,7 @@ fn evaluate_target<F>(
     platform: &dyn PlatformOps,
     clean_keeper: &Path,
     keeper_meta: &fs::Metadata,
-    keeper_is_virtual: bool,
+    virtual_entry: Option<&(String, u64)>,
     clean_target: &Path,
     reserved_dests: &mut HashSet<PathBuf>,
     dev_of: &F,
@@ -873,6 +1069,7 @@ fn evaluate_target<F>(
 where
     F: Fn(&Path, &fs::Metadata) -> u64,
 {
+    let keeper_is_virtual = virtual_entry.is_some();
     let target_meta = match fs::symlink_metadata(clean_target) {
         Ok(m) => m,
         Err(e) => {
@@ -932,11 +1129,25 @@ where
         mismatch_err,
     ) = if !is_dir {
         let t_size = target_meta.len();
-        if keeper_is_virtual {
-            let t_ext = inspect_extents_or_fallback(platform, clean_target, t_size);
-            let non_shared = t_ext.physical_non_shared.min(t_size);
-            let pinned = t_ext.shared_bytes.min(t_size);
-            (t_size, non_shared, pinned, false, false, false, None)
+        if let Some((_, entry_size)) = virtual_entry {
+            if t_size != *entry_size {
+                (
+                    t_size,
+                    0,
+                    0,
+                    false,
+                    false,
+                    false,
+                    Some(format!(
+                        "target size ({t_size}) differs from virtual archive keeper entry ({entry_size})"
+                    )),
+                )
+            } else {
+                let t_ext = inspect_extents_or_fallback(platform, clean_target, t_size);
+                let non_shared = t_ext.physical_non_shared.min(t_size);
+                let pinned = t_ext.shared_bytes.min(t_size);
+                (t_size, non_shared, pinned, false, false, false, None)
+            }
         } else if t_size != keeper_meta.len() {
             (
                 t_size,
@@ -962,6 +1173,20 @@ where
             let same_ino = same_dev
                 && meta_ino(keeper_meta) == meta_ino(&target_meta)
                 && meta_ino(keeper_meta) != 0;
+            let sole_keeper_err = if same_ino
+                && matches!(
+                    req.action,
+                    RemediationAction::Delete | RemediationAction::Recycle
+                )
+                && (meta_nlink(&target_meta) <= 1 || meta_nlink(keeper_meta) <= 1)
+            {
+                Some(format!(
+                    "refusing to {}: target shares sole inode (nlink <= 1) with keeper",
+                    req.action.as_str()
+                ))
+            } else {
+                None
+            };
             let t_ext = inspect_extents_or_fallback(platform, clean_target, t_size);
             let non_shared = if same_ino {
                 0
@@ -984,7 +1209,7 @@ where
                 same_ino,
                 already_reflinked,
                 cross_dev,
-                None,
+                sole_keeper_err,
             )
         }
     } else {
@@ -1154,22 +1379,38 @@ where
                     };
                 }
             };
-            if loc.is_dsm_share && !loc.recycle_root.is_dir() && !req.create_recycle_if_missing {
-                let msg = format!(
-                    "DSM Recycle Bin not enabled at {} (enable Recycle Bin in DSM Control Panel or set create_recycle_if_missing)",
-                    loc.recycle_root.display()
-                );
-                return TargetEvaluation {
-                    dest_path: None,
-                    eligible: false,
-                    is_skip: true,
-                    reason: Some(msg.clone()),
-                    warning: Some(msg),
-                    apparent_bytes,
-                    physical_freed_bytes: 0,
-                    pinned_bytes: raw_pinned,
-                    is_dir,
-                };
+            match check_real_dir_if_exists(&loc.recycle_root) {
+                Err(msg) => {
+                    return TargetEvaluation {
+                        dest_path: None,
+                        eligible: false,
+                        is_skip: false,
+                        reason: Some(msg),
+                        warning: None,
+                        apparent_bytes,
+                        physical_freed_bytes: 0,
+                        pinned_bytes: raw_pinned,
+                        is_dir,
+                    };
+                }
+                Ok(exists) if loc.is_dsm_share && !exists && !req.create_recycle_if_missing => {
+                    let msg = format!(
+                        "DSM Recycle Bin not enabled at {} (enable Recycle Bin in DSM Control Panel or set create_recycle_if_missing)",
+                        loc.recycle_root.display()
+                    );
+                    return TargetEvaluation {
+                        dest_path: None,
+                        eligible: false,
+                        is_skip: true,
+                        reason: Some(msg.clone()),
+                        warning: Some(msg),
+                        apparent_bytes,
+                        physical_freed_bytes: 0,
+                        pinned_bytes: raw_pinned,
+                        is_dir,
+                    };
+                }
+                Ok(_) => {}
             }
             let dest =
                 resolve_collision_free_dest(&loc.recycle_root, &loc.rel_path, reserved_dests);
@@ -1384,7 +1625,7 @@ where
                 platform,
                 &keeper.clean_path,
                 &keeper.meta,
-                keeper.is_virtual,
+                keeper.virtual_entry.as_ref(),
                 &clean_target,
                 &mut reserved_dests,
                 dev_of,
@@ -1454,7 +1695,7 @@ where
                 if let Ok(loc) =
                     resolve_recycle_location(&clean_target, &keeper.clean_path, &req.scan_root)
                     && loc.is_dsm_share
-                    && !loc.recycle_root.is_dir()
+                    && !check_real_dir_if_exists(&loc.recycle_root)?
                 {
                     return Err(format!(
                         "DSM Recycle Bin not enabled at {} (enable Recycle Bin in DSM Control Panel or set create_recycle_if_missing = true)",
@@ -1483,7 +1724,7 @@ where
                 platform,
                 &keeper.clean_path,
                 &keeper.meta,
-                keeper.is_virtual,
+                keeper.virtual_entry.as_ref(),
                 &clean_target,
                 &mut dry_reserved_dests,
                 dev_of,
@@ -1567,7 +1808,7 @@ where
                 req,
                 platform,
                 &keeper.clean_path,
-                keeper.is_virtual,
+                keeper.virtual_entry.as_ref(),
                 &clean_target,
                 eval.is_dir,
             );
@@ -1793,49 +2034,91 @@ fn verify_folder_pair_matches(
 
 fn verify_virtual_keeper_and_target(
     keeper_container: &Path,
+    entry_name: &str,
     target_file: &Path,
 ) -> Result<(), String> {
-    let k_meta = fs::symlink_metadata(keeper_container).map_err(|e| {
-        format!(
-            "keeper archive container unavailable before mutation ({}): {e}",
-            keeper_container.display()
-        )
-    })?;
-    if k_meta.file_type().is_symlink() || !k_meta.is_file() {
+    if has_symlink_ancestor(keeper_container) {
         return Err(format!(
-            "keeper archive container is not a regular file: {}",
+            "refusing keeper archive container with symlinked ancestor directory: {}",
             keeper_container.display()
         ));
     }
-    let t_meta = fs::symlink_metadata(target_file).map_err(|e| {
-        format!(
-            "target file unavailable before mutation ({}): {e}",
-            target_file.display()
-        )
-    })?;
-    if t_meta.file_type().is_symlink() || !t_meta.is_file() {
+    if has_symlink_ancestor(target_file) {
         return Err(format!(
-            "target is not a regular file: {}",
+            "refusing target path with symlinked ancestor directory: {}",
             target_file.display()
         ));
     }
-    Ok(())
+    if !crate::archive::is_archive_extension(keeper_container) {
+        return Err(format!(
+            "virtual keeper container does not have a supported archive extension: {}",
+            keeper_container.display()
+        ));
+    }
+    crate::archive::verify_archive_entry_matches_target(keeper_container, entry_name, target_file)
 }
 
 fn execute_single_item(
     req: &RemediationRequest,
     platform: &dyn PlatformOps,
     clean_keeper: &Path,
-    keeper_is_virtual: bool,
+    virtual_entry: Option<&(String, u64)>,
     clean_target: &Path,
     is_dir: bool,
 ) -> Result<Option<String>, String> {
+    let keeper_is_virtual = virtual_entry.is_some();
+    if has_symlink_ancestor(clean_keeper) {
+        return Err(format!(
+            "refusing keeper path with symlinked ancestor directory: {}",
+            clean_keeper.display()
+        ));
+    }
+    if has_symlink_ancestor(clean_target) {
+        return Err(format!(
+            "refusing target path with symlinked ancestor directory: {}",
+            clean_target.display()
+        ));
+    }
+    if req.action == RemediationAction::Delete {
+        check_protected_root_target(clean_target, &req.scan_root, "delete")?;
+    }
     if !is_dir {
-        let len = if keeper_is_virtual {
-            verify_virtual_keeper_and_target(clean_keeper, clean_target)?;
-            0
+        let len = if let Some((entry_name, _)) = virtual_entry {
+            match req.action {
+                RemediationAction::Hardlink => {
+                    return Err("cannot hardlink against virtual archive entry keeper".to_string());
+                }
+                RemediationAction::Reflink => {
+                    return Err("cannot reflink against virtual archive entry keeper".to_string());
+                }
+                RemediationAction::Delete | RemediationAction::Recycle => {
+                    verify_virtual_keeper_and_target(clean_keeper, entry_name, clean_target)?;
+                    0
+                }
+            }
         } else {
-            verify_file_pair_matches(clean_keeper, clean_target)?
+            let l = verify_file_pair_matches(clean_keeper, clean_target)?;
+            if matches!(
+                req.action,
+                RemediationAction::Delete | RemediationAction::Recycle
+            ) {
+                let k_meta = fs::symlink_metadata(clean_keeper)
+                    .map_err(|e| format!("failed to stat {}: {e}", clean_keeper.display()))?;
+                let t_meta = fs::symlink_metadata(clean_target)
+                    .map_err(|e| format!("failed to stat {}: {e}", clean_target.display()))?;
+                let same_ino = meta_dev(&k_meta) == meta_dev(&t_meta)
+                    && meta_ino(&k_meta) == meta_ino(&t_meta)
+                    && meta_ino(&k_meta) != 0;
+                if same_ino && (meta_nlink(&t_meta) <= 1 || meta_nlink(&k_meta) <= 1) {
+                    return Err(format!(
+                        "refusing to {}: target {} shares sole inode (nlink <= 1) with keeper {}",
+                        req.action.as_str(),
+                        clean_target.display(),
+                        clean_keeper.display()
+                    ));
+                }
+            }
+            l
         };
         match req.action {
             RemediationAction::Recycle => {
@@ -1967,12 +2250,34 @@ fn atomic_replace_hardlink(keeper_file: &Path, target_file: &Path) -> Result<(),
     Ok(())
 }
 
+fn check_real_dir_if_exists(dir: &Path) -> Result<bool, String> {
+    if has_symlink_ancestor(dir) {
+        return Err(format!(
+            "refusing #recycle path with symlinked ancestor: {}",
+            dir.display()
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing unsafe #recycle path (symlink or non-directory): {}",
+                    dir.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("failed to stat #recycle {}: {e}", dir.display())),
+    }
+}
+
 fn ensure_recycle_root(
     recycle_root: &Path,
     allow_create_dsm: bool,
     is_dsm_share: bool,
 ) -> Result<(), String> {
-    if recycle_root.is_dir() {
+    if check_real_dir_if_exists(recycle_root)? {
         return Ok(());
     }
     if is_dsm_share && !allow_create_dsm {
@@ -1982,6 +2287,12 @@ fn ensure_recycle_root(
         ));
     }
     if let Some(parent) = recycle_root.parent() {
+        if has_symlink_ancestor(parent) {
+            return Err(format!(
+                "refusing recycle parent with symlinked ancestor: {}",
+                parent.display()
+            ));
+        }
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create recycle parent {}: {e}", parent.display()))?;
     }
@@ -1993,12 +2304,71 @@ fn ensure_recycle_root(
     }
     match builder.create(recycle_root) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && recycle_root.is_dir() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if check_real_dir_if_exists(recycle_root)? {
+                Ok(())
+            } else {
+                Err(format!(
+                    "failed to verify #recycle directory {}",
+                    recycle_root.display()
+                ))
+            }
+        }
         Err(e) => Err(format!(
             "failed to create #recycle directory {}: {e}",
             recycle_root.display()
         )),
     }
+}
+
+fn create_subdir_no_symlink(base_dir: &Path, rel_sub: &Path) -> Result<(), String> {
+    let mut cur = base_dir.to_path_buf();
+    for comp in rel_sub.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(format!(
+                "invalid relative recycle path component in {}",
+                rel_sub.display()
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing symlink or non-directory under #recycle: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur).map_err(|se| {
+                        format!("failed to stat recycle dir {}: {se}", cur.display())
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "refusing symlink or non-directory under #recycle: {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(ce) => {
+                    return Err(format!(
+                        "failed to create recycle subdirectory {}: {ce}",
+                        cur.display()
+                    ));
+                }
+            },
+            Err(e) => {
+                return Err(format!(
+                    "failed to stat recycle subdirectory {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn move_to_recycle(
@@ -2015,17 +2385,20 @@ fn move_to_recycle(
         loc.is_dsm_share,
     )?;
 
+    if let Some(rel_parent) = loc.rel_path.parent()
+        && !rel_parent.as_os_str().is_empty()
+    {
+        create_subdir_no_symlink(&loc.recycle_root, rel_parent)?;
+    }
+
     let empty_reserved = HashSet::new();
     let dest = resolve_collision_free_dest(&loc.recycle_root, &loc.rel_path, &empty_reserved);
-    let dest_parent = dest
-        .parent()
-        .ok_or_else(|| format!("invalid recycle destination: {}", dest.display()))?;
-    fs::create_dir_all(dest_parent).map_err(|e| {
-        format!(
-            "failed to create recycle subdirectory {}: {e}",
-            dest_parent.display()
-        )
-    })?;
+    if has_symlink_ancestor(&dest) {
+        return Err(format!(
+            "refusing recycle destination with symlinked ancestor: {}",
+            dest.display()
+        ));
+    }
 
     match fs::rename(clean_target, &dest) {
         Ok(()) => Ok(dest),
@@ -3058,13 +3431,71 @@ mod tests {
         assert!(err.contains("nested inside keeper_path"), "got: {err}");
     }
 
+    fn build_single_stored_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        let crc = crc32fast::hash(data);
+        let name_bytes = entry_name.as_bytes();
+        let mut out = Vec::new();
+        // Local file header (30 bytes)
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        let cd_offset = out.len() as u32;
+        // Central directory file header (46 bytes)
+        out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        // EOCD (22 bytes)
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
     #[test]
     fn rejects_virtual_archive_target_and_allows_remediating_matching_unpacked_file() {
         let tmp = TempDir::new().unwrap();
         let archive_path = tmp.path().join("backup.zip");
         let unpacked_path = tmp.path().join("photo.bin");
-        fs::write(&archive_path, b"PK\x05\x06dummyzip").unwrap();
-        fs::write(&unpacked_path, vec![0x42u8; 4096]).unwrap();
+        let payload = vec![0x42u8; 4096];
+        fs::write(
+            &archive_path,
+            build_single_stored_zip("inner/photo.bin", &payload),
+        )
+        .unwrap();
+        fs::write(&unpacked_path, &payload).unwrap();
         let platform = MockPlatform::default();
 
         let virtual_entry = format!("{}::inner/photo.bin", archive_path.display());
@@ -3190,5 +3621,228 @@ mod tests {
         );
         assert!(report.groups[0].items[0].is_keeper);
         assert!(!report.groups[0].items[3].is_keeper);
+    }
+
+    #[test]
+    fn rejects_fake_virtual_keeper_paths_and_crc_mismatches() {
+        let tmp = TempDir::new().unwrap();
+        let fake_txt = tmp.path().join("notes.txt");
+        let real_zip = tmp.path().join("backup.zip");
+        let target = tmp.path().join("photo.bin");
+        let payload = vec![0x42u8; 4096];
+        fs::write(&fake_txt, b"not an archive").unwrap();
+        fs::write(
+            &real_zip,
+            build_single_stored_zip("inner/photo.bin", &payload),
+        )
+        .unwrap();
+        fs::write(&target, &payload).unwrap();
+        let platform = MockPlatform::default();
+
+        // 1. Non-archive container before `::` must be rejected.
+        let non_archive_req = RemediationRequest {
+            action: RemediationAction::Delete,
+            dry_run: false,
+            confirm_permanent: true,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "g-non-arch".to_string(),
+                keeper_path: format!("{}::inner/photo.bin", fake_txt.display()),
+                target_paths: vec![target.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        assert!(plan_remediation(&non_archive_req, &platform).is_err());
+        assert!(execute_remediation(&non_archive_req, &platform, None).is_err());
+        assert!(target.exists());
+
+        // 2. Real archive container with nonexistent `::` entry must be rejected.
+        let fake_entry_req = RemediationRequest {
+            action: RemediationAction::Recycle,
+            dry_run: false,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "g-fake-entry".to_string(),
+                keeper_path: format!("{}::nonexistent", real_zip.display()),
+                target_paths: vec![target.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        assert!(plan_remediation(&fake_entry_req, &platform).is_err());
+        assert!(execute_remediation(&fake_entry_req, &platform, None).is_err());
+        assert!(target.exists());
+
+        // 3. Real archive entry with same length but mismatched CRC32 must fail before Delete.
+        fs::write(&target, vec![0x99u8; 4096]).unwrap();
+        let crc_mismatch_req = RemediationRequest {
+            action: RemediationAction::Delete,
+            dry_run: false,
+            confirm_permanent: true,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "g-crc".to_string(),
+                keeper_path: format!("{}::inner/photo.bin", real_zip.display()),
+                target_paths: vec![target.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        let outcome = execute_remediation(&crc_mismatch_req, &platform, None).unwrap();
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failed, 1);
+        assert!(
+            outcome.results[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("CRC32 mismatch")),
+            "unexpected outcome: {:?}",
+            outcome.results[0].error
+        );
+        assert!(target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_ancestor_sole_keeper_recycle_symlink_and_delete_roots() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sole_keeper = real_dir.join("sole.bin");
+        fs::write(&sole_keeper, b"precious sole copy").unwrap();
+
+        let sym_dir = tmp.path().join("sym_dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        let aliased_target = sym_dir.join("sole.bin");
+
+        let platform = MockPlatform::default();
+        let sym_req = RemediationRequest {
+            action: RemediationAction::Delete,
+            dry_run: false,
+            confirm_permanent: true,
+            scan_root: tmp.path().to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "g-sym".to_string(),
+                keeper_path: sole_keeper.to_string_lossy().into_owned(),
+                target_paths: vec![aliased_target.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        assert!(plan_remediation(&sym_req, &platform).is_err());
+        assert!(execute_remediation(&sym_req, &platform, None).is_err());
+        assert!(sole_keeper.exists());
+
+        // Symlinked #recycle directory must be rejected.
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let scan_dir = tmp.path().join("scan");
+        fs::create_dir_all(&scan_dir).unwrap();
+        let k2 = scan_dir.join("k.bin");
+        let t2 = scan_dir.join("t.bin");
+        fs::write(&k2, b"same").unwrap();
+        fs::write(&t2, b"same").unwrap();
+        symlink(&outside_dir, scan_dir.join("#recycle")).unwrap();
+
+        let recycle_sym_req = RemediationRequest {
+            action: RemediationAction::Recycle,
+            dry_run: false,
+            scan_root: scan_dir.to_string_lossy().into_owned(),
+            operations: vec![RemediationOp {
+                group_id: "g-rec-sym".to_string(),
+                keeper_path: k2.to_string_lossy().into_owned(),
+                target_paths: vec![t2.to_string_lossy().into_owned()],
+            }],
+            ..Default::default()
+        };
+        let out = execute_remediation(&recycle_sym_req, &platform, None).unwrap();
+        assert_eq!(out.succeeded, 0);
+        assert_eq!(out.failed, 1);
+        assert!(t2.exists());
+
+        // Delete on /, /volume*, DSM share roots, and scan_root itself must be rejected.
+        for protected_root in [
+            "/".to_string(),
+            "/volume1".to_string(),
+            "/volume1/share".to_string(),
+            scan_dir.to_string_lossy().into_owned(),
+        ] {
+            let root_del = RemediationRequest {
+                action: RemediationAction::Delete,
+                dry_run: true,
+                confirm_permanent: true,
+                scan_root: scan_dir.to_string_lossy().into_owned(),
+                operations: vec![RemediationOp {
+                    group_id: "g-root".to_string(),
+                    keeper_path: k2.to_string_lossy().into_owned(),
+                    target_paths: vec![protected_root],
+                }],
+                ..Default::default()
+            };
+            assert!(plan_remediation(&root_del, &platform).is_err());
+        }
+
+        // Case-insensitive DSM forbidden check.
+        assert!(is_dsm_forbidden_path("/volume1/@ActiveBackup/x"));
+        assert!(is_dsm_forbidden_path("/volume1/@activebackup/x"));
+        assert!(is_dsm_forbidden_path("/volume1/@DOCKER/x"));
+        assert!(is_dsm_forbidden_path("/volume1/share/#SNAPSHOT/x"));
+    }
+
+    #[test]
+    fn apply_keep_policy_reranking_normalizes_similarity_size_and_reclaimable_bytes() {
+        let mut old_keeper = make_item("/photos/other/big.jpg", 5000, 100, false);
+        old_keeper.width = Some(1920);
+        old_keeper.height = Some(1080);
+        old_keeper.is_keeper = true;
+        old_keeper.similarity_pct = Some(100.0);
+
+        let mut preferred_new = make_item("/photos/preferred/med.jpg", 2000, 200, false);
+        preferred_new.width = Some(1920);
+        preferred_new.height = Some(1080);
+        preferred_new.is_keeper = false;
+        preferred_new.similarity_pct = Some(91.5);
+
+        let mut third = make_item("/photos/other/small.jpg", 1500, 300, false);
+        third.width = Some(1280);
+        third.height = Some(720);
+        third.is_keeper = false;
+        third.similarity_pct = Some(88.0);
+
+        let mut group = make_group(
+            "img-rerank",
+            DedupeGroupKind::Image,
+            vec![old_keeper, preferred_new, third],
+        );
+        group.mode = DedupeMode::Image;
+        group.similarity_pct = Some(91.5);
+
+        let mut report = DuplicateReport {
+            mode: DedupeMode::Image,
+            groups: vec![group],
+            ..Default::default()
+        };
+
+        let policy = KeepPolicy {
+            preferred_roots: vec!["/photos/preferred".to_string()],
+            ..Default::default()
+        };
+        apply_keep_policy(&mut report, &policy);
+
+        let g = &report.groups[0];
+        assert_eq!(g.items[0].path, "/photos/preferred/med.jpg");
+        assert!(g.items[0].is_keeper);
+        assert_eq!(g.items[0].similarity_pct, Some(100.0));
+
+        assert_eq!(g.items[1].path, "/photos/other/big.jpg");
+        assert!(!g.items[1].is_keeper);
+        assert_eq!(g.items[1].similarity_pct, Some(91.5));
+
+        assert_eq!(g.items[2].path, "/photos/other/small.jpg");
+        assert!(!g.items[2].is_keeper);
+        assert_eq!(g.items[2].similarity_pct, Some(88.0));
+
+        assert_eq!(g.size, 2000);
+        assert_eq!(g.reclaimable_bytes, 5000 + 1500);
+        assert_eq!(report.reclaimable_bytes, 6500);
     }
 }

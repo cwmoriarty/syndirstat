@@ -1,7 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::models::{BtrfsInfo, SharedFolder, VolumeInfo};
-use crate::platform::{PlatformOps, parse_proc_mounts};
+use crate::platform::PlatformOps;
+#[cfg(target_os = "linux")]
+use crate::platform::parse_proc_mounts;
 
 pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
     let mut volumes = Vec::new();
@@ -371,12 +373,6 @@ fn detect_fstype_from_proc(path: &Path) -> String {
         .max_by_key(|entry| entry.mount_point.as_os_str().len())
         .map(|entry| entry.fs_type.clone())
         .unwrap_or_else(|| "unknown".to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
-fn _keep_parse_proc_mounts_referenced() {
-    let _ = parse_proc_mounts("");
 }
 
 fn unescape_mount_spaces(raw: &str) -> String {

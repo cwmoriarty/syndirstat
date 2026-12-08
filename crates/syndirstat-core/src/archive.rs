@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::db::Database;
 use crate::dedupe::{
-    ExpectedFileMeta, FileEntry, ReadFailure, collect_scoped_files, compare_file_preference,
+    ExpectedFileMeta, FileEntry, ReadFailure, collect_matching_files, compare_file_preference,
     flush_db_cache, fstat_matches, full_hash_file, inspect_cached_extent, lookup_cached_digest,
     partial_hash_file, verify_file_lstat,
 };
@@ -21,8 +22,81 @@ use crate::platform::{ExtentSummary, PlatformOps};
 use crate::volumes::lexical_clean;
 
 const DB_BATCH_SIZE: usize = 500;
+const ARCHIVE_DB_BATCH_SIZE: usize = 100;
+const MAX_7Z_HEADER_COUNT: usize = 1_000_000;
 const XZ_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const XZ_CHANNEL_SLOTS: usize = 4;
+
+#[derive(Clone)]
+struct RamBudget {
+    used: Arc<AtomicU64>,
+    limit: u64,
+}
+
+struct RamReservation {
+    used: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl RamBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            used: Arc::new(AtomicU64::new(0)),
+            limit,
+        }
+    }
+
+    fn empty_reservation(&self) -> RamReservation {
+        RamReservation {
+            used: Arc::clone(&self.used),
+            bytes: 0,
+        }
+    }
+
+    fn try_reserve(&self, bytes: u64) -> Option<RamReservation> {
+        let mut res = self.empty_reservation();
+        if res.try_grow(bytes, self.limit) {
+            Some(res)
+        } else {
+            None
+        }
+    }
+}
+
+impl RamReservation {
+    fn try_grow(&mut self, add: u64, limit: u64) -> bool {
+        if add == 0 {
+            return true;
+        }
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(add) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.bytes = self.bytes.saturating_add(add);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for RamReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveFormat {
@@ -99,6 +173,184 @@ struct UnpackedCrcCandidate {
     crc32: u32,
 }
 
+/// Returns `true` if `path` has a supported archive file extension.
+pub fn is_archive_extension(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| detect_archive_format(name).is_some())
+}
+
+/// Parses `container` and returns `(uncompressed_size, crc32)` for `entry_name`.
+pub fn lookup_archive_entry(container: &Path, entry_name: &str) -> Result<(u64, u32), String> {
+    let file_name = container
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid archive container path: {}", container.display()))?;
+    let fmt = detect_archive_format(file_name).ok_or_else(|| {
+        format!(
+            "unsupported archive container extension: {}",
+            container.display()
+        )
+    })?;
+
+    let trimmed = entry_name.trim();
+    if trimmed.is_empty() {
+        return Err("empty virtual archive entry name".to_string());
+    }
+    let parts: Vec<String> = trimmed.split("::").map(normalize_entry_path).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("invalid virtual archive entry path: {entry_name}"));
+    }
+    let depth_needed = parts.len().saturating_sub(1);
+    if depth_needed > 3 {
+        return Err(format!(
+            "virtual archive entry exceeds maximum nesting depth (3): {entry_name}"
+        ));
+    }
+    let normalized_target = parts.join("::");
+
+    let meta = fs::symlink_metadata(container).map_err(|e| {
+        format!(
+            "keeper archive container unavailable ({}): {e}",
+            container.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "keeper archive container is not a regular file: {}",
+            container.display()
+        ));
+    }
+
+    let (mtime_sec, mtime_nsec) = crate::dedupe::meta_mtime(&meta);
+    let expected = ExpectedFileMeta {
+        node_id: crate::tree::NodeId(0),
+        size: meta.len(),
+        mtime_sec,
+        mtime_nsec,
+    };
+    let budget = RamBudget::new(64u64 * 1024 * 1024);
+    let cancel = AtomicBool::new(false);
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+
+    let (entries, _warnings) = index_archive_file(
+        container,
+        &expected,
+        fmt,
+        true,
+        depth_needed as u8,
+        &budget,
+        &cancel,
+        &mut buf,
+    )
+    .map_err(|e| match e {
+        ArchiveReadError::Cancelled => "archive verification cancelled".to_string(),
+        ArchiveReadError::Mutated => format!(
+            "keeper archive container mutated during verification: {}",
+            container.display()
+        ),
+        ArchiveReadError::ParseOrIo(msg) => {
+            format!(
+                "failed to parse keeper archive {}: {msg}",
+                container.display()
+            )
+        }
+    })?;
+
+    entries
+        .into_iter()
+        .find(|e| e.entry_path == normalized_target)
+        .map(|e| (e.uncompressed_size, e.crc32))
+        .ok_or_else(|| {
+            format!(
+                "archive entry '{}' not found in {}",
+                entry_name,
+                container.display()
+            )
+        })
+}
+
+/// Verifies that `container`'s named `entry_name` exists and matches `target_path`'s
+/// exact byte length and streaming CRC32 checksum.
+pub fn verify_archive_entry_matches_target(
+    container: &Path,
+    entry_name: &str,
+    target_path: &Path,
+) -> Result<(), String> {
+    let (expected_len, expected_crc32) = lookup_archive_entry(container, entry_name)?;
+
+    let t_meta = fs::symlink_metadata(target_path).map_err(|e| {
+        format!(
+            "target file unavailable before mutation ({}): {e}",
+            target_path.display()
+        )
+    })?;
+    if t_meta.file_type().is_symlink() || !t_meta.is_file() {
+        return Err(format!(
+            "target is not a regular file: {}",
+            target_path.display()
+        ));
+    }
+    if t_meta.len() != expected_len {
+        return Err(format!(
+            "target size ({}) differs from archive entry '{}' size ({}) in {}",
+            t_meta.len(),
+            entry_name,
+            expected_len,
+            container.display()
+        ));
+    }
+
+    let mut file = File::open(target_path).map_err(|e| {
+        format!(
+            "failed to open target file {} for CRC32 verification: {e}",
+            target_path.display()
+        )
+    })?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            format!(
+                "failed reading target file {} during CRC32 verification: {e}",
+                target_path.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > expected_len {
+            return Err(format!(
+                "target file {} grew during CRC32 verification",
+                target_path.display()
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total_read != expected_len {
+        return Err(format!(
+            "target file {} shrank during CRC32 verification ({} != {})",
+            target_path.display(),
+            total_read,
+            expected_len
+        ));
+    }
+    let actual_crc32 = hasher.finalize();
+    if actual_crc32 != expected_crc32 {
+        return Err(format!(
+            "CRC32 mismatch between archive entry '{}::{}' ({:08x}) and target {} ({:08x})",
+            container.display(),
+            entry_name,
+            expected_crc32,
+            target_path.display(),
+            actual_crc32
+        ));
+    }
+    Ok(())
+}
+
 /// Runs Tier 4 archive duplicate & X-Ray detection over a scanned snapshot.
 pub fn find_archive_duplicates(
     cancel: &AtomicBool,
@@ -139,14 +391,30 @@ pub fn find_archive_duplicates(
     }
 
     let scan_root = lexical_clean(Path::new(&snap.root_path));
-    let scoped_files = collect_scoped_files(
+    let whole_only = params.archive_mode == ArchiveMode::WholeOnly;
+    let deep_stream = params.archive_mode == ArchiveMode::DeepStream;
+    let min_size = params.min_size;
+    let (examined, scoped_files) = collect_matching_files(
         &snap.tree,
         &scan_root,
         params.scope_path.as_deref(),
         params.ignore_eadir,
         params.include_recycle,
+        |name_bytes, size| {
+            if size == 0 {
+                return false;
+            }
+            let fmt = std::str::from_utf8(name_bytes)
+                .ok()
+                .and_then(detect_archive_format);
+            if whole_only {
+                fmt.is_some() && size >= min_size
+            } else {
+                fmt.is_some_and(|f| deep_stream || f.is_header_xray_supported()) || size >= min_size
+            }
+        },
     );
-    report.files_examined = scoped_files.len();
+    report.files_examined = examined;
 
     match params.archive_mode {
         ArchiveMode::WholeOnly => run_whole_archive_dedupe(
@@ -155,7 +423,7 @@ pub fn find_archive_duplicates(
             params,
             db,
             platform,
-            &mut report,
+            report,
             started,
             &on_progress,
         ),
@@ -165,7 +433,7 @@ pub fn find_archive_duplicates(
             params,
             db,
             platform,
-            &mut report,
+            report,
             started,
             &on_progress,
         ),
@@ -203,7 +471,7 @@ fn run_whole_archive_dedupe(
     params: &ArchiveDedupeParams,
     db: Option<&Database>,
     platform: &dyn PlatformOps,
-    report: &mut DuplicateReport,
+    mut report: DuplicateReport,
     started: Instant,
     on_progress: &(impl Fn(DedupeProgress) + Send + Sync),
 ) -> Result<DuplicateReport, String> {
@@ -261,6 +529,7 @@ fn run_whole_archive_dedupe(
         .collect();
 
     let mut digests: HashMap<usize, String> = HashMap::new();
+    let mut pending_db_rows: Vec<CachedHashRow> = Vec::new();
     let mut stage3a_items: Vec<(ScheduledFile, ExpectedFileMeta)> = Vec::new();
     let mut stage3b_items: Vec<(ScheduledFile, ExpectedFileMeta)> = Vec::new();
 
@@ -276,6 +545,7 @@ fn run_whole_archive_dedupe(
                 HashAlgo::Blake3,
                 false,
                 db,
+                &mut pending_db_rows,
             ) {
                 digests.insert(idx, d);
             } else {
@@ -361,7 +631,6 @@ fn run_whole_archive_dedupe(
     }
 
     let mut files_hashed = 0usize;
-    let mut pending_db_rows: Vec<CachedHashRow> = Vec::new();
     if !stage3b_items.is_empty() {
         let sched_list: Vec<ScheduledFile> = stage3b_items.iter().map(|(s, _)| s.clone()).collect();
         let pool_mode = scheduler.classify_pool_mode(&sched_list);
@@ -421,6 +690,7 @@ fn run_whole_archive_dedupe(
         }
         flush_db_cache(db, &mut pending_db_rows);
     }
+    flush_db_cache(db, &mut pending_db_rows);
 
     let mut groups_map: HashMap<(String, u64), Vec<usize>> = HashMap::new();
     for (idx, digest) in digests {
@@ -527,7 +797,7 @@ fn run_whole_archive_dedupe(
         error: String::new(),
     });
 
-    Ok(report.clone())
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,13 +807,16 @@ fn run_xray_archive_dedupe(
     params: &ArchiveDedupeParams,
     db: Option<&Database>,
     platform: &dyn PlatformOps,
-    report: &mut DuplicateReport,
+    mut report: DuplicateReport,
     started: Instant,
     on_progress: &(impl Fn(DedupeProgress) + Send + Sync),
 ) -> Result<DuplicateReport, String> {
     let deep_stream = params.archive_mode == ArchiveMode::DeepStream;
     let max_nested_depth = params.effective_nested_depth();
-    let max_ram_bytes = params.max_archive_ram_mb.saturating_mul(1024 * 1024);
+    let max_ram_bytes = params
+        .effective_max_archive_ram_mb()
+        .saturating_mul(1024 * 1024);
+    let ram_budget = RamBudget::new(max_ram_bytes);
 
     let mut archive_files: Vec<(FileEntry, ArchiveFormat)> = Vec::new();
     let mut unpacked_files: Vec<FileEntry> = Vec::new();
@@ -662,7 +935,7 @@ fn run_xray_archive_dedupe(
                     fmt,
                     deep_stream,
                     max_nested_depth,
-                    max_ram_bytes,
+                    &ram_budget,
                     cancel,
                     buf,
                 );
@@ -682,6 +955,7 @@ fn run_xray_archive_dedupe(
             })
             .map_err(|Cancelled| "archive deduplication cancelled".to_string())?;
 
+        let mut pending_archive_batches: Vec<(String, Vec<ArchiveEntryRow>)> = Vec::new();
         for (arch_idx, outcome) in parsed_outcomes {
             let (f, _) = &archive_files[arch_idx];
             let path_str = f.path.to_string_lossy().into_owned();
@@ -706,7 +980,15 @@ fn run_xray_archive_dedupe(
                                 depth: e.depth,
                             })
                             .collect();
-                        let _ = database.put_cached_archive_entries(&path_str, &db_rows);
+                        pending_archive_batches.push((path_str.clone(), db_rows));
+                        if pending_archive_batches.len() >= ARCHIVE_DB_BATCH_SIZE {
+                            let refs: Vec<(&str, &[ArchiveEntryRow])> = pending_archive_batches
+                                .iter()
+                                .map(|(p, r)| (p.as_str(), r.as_slice()))
+                                .collect();
+                            let _ = database.put_cached_archive_entries_batch(&refs);
+                            pending_archive_batches.clear();
+                        }
                     }
                     for e in parsed {
                         if e.uncompressed_size >= params.min_size && e.uncompressed_size > 0 {
@@ -737,6 +1019,15 @@ fn run_xray_archive_dedupe(
                         .push(format!("archive parse warning for {path_str}: {msg}"));
                 }
             }
+        }
+        if !pending_archive_batches.is_empty()
+            && let Some(database) = db
+        {
+            let refs: Vec<(&str, &[ArchiveEntryRow])> = pending_archive_batches
+                .iter()
+                .map(|(p, r)| (p.as_str(), r.as_slice()))
+                .collect();
+            let _ = database.put_cached_archive_entries_batch(&refs);
         }
     }
 
@@ -953,6 +1244,7 @@ fn run_xray_archive_dedupe(
             .then_with(|| a.hash.cmp(&b.hash))
     });
 
+    report.file_groups_count = groups.len();
     report.groups_count = groups.len();
     report.duplicate_files_count = groups.iter().map(|g| g.items.len().saturating_sub(1)).sum();
     report.reclaimable_bytes = groups.iter().map(|g| g.reclaimable_bytes).sum();
@@ -971,7 +1263,7 @@ fn run_xray_archive_dedupe(
         error: String::new(),
     });
 
-    Ok(report.clone())
+    Ok(report)
 }
 
 fn compute_file_crc32(
@@ -1023,7 +1315,7 @@ fn index_archive_file(
     fmt: ArchiveFormat,
     deep_stream: bool,
     max_nested_depth: u8,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     buf: &mut [u8],
 ) -> Result<(Vec<ParsedArchiveEntry>, Vec<String>), ArchiveReadError> {
@@ -1045,32 +1337,24 @@ fn index_archive_file(
             "",
             0,
             nested_cap,
-            max_ram_bytes,
+            budget,
             cancel,
             &mut entries,
             &mut warnings,
         ),
-        ArchiveFormat::SevenZ => parse_7z_reader(
-            &mut file,
-            max_ram_bytes,
-            cancel,
-            &mut entries,
-            &mut warnings,
-        ),
-        ArchiveFormat::Rar => parse_rar_reader(
-            &mut file,
-            max_ram_bytes,
-            cancel,
-            &mut entries,
-            &mut warnings,
-        ),
+        ArchiveFormat::SevenZ => {
+            parse_7z_reader(&mut file, budget, cancel, &mut entries, &mut warnings)
+        }
+        ArchiveFormat::Rar => {
+            parse_rar_reader(&mut file, budget, cancel, &mut entries, &mut warnings)
+        }
         fmt if fmt.is_tar_family() => index_tar_file(
             &mut file,
             fmt,
             "",
             0,
             nested_cap,
-            max_ram_bytes,
+            budget,
             cancel,
             buf,
             &mut entries,
@@ -1132,7 +1416,7 @@ fn parse_zip_reader<R: Read + Seek>(
     prefix: &str,
     depth: u8,
     max_nested_depth: u8,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     out: &mut Vec<ParsedArchiveEntry>,
     warnings: &mut Vec<String>,
@@ -1196,7 +1480,10 @@ fn parse_zip_reader<R: Read + Seek>(
             .map_err(|e| format!("zip64 locator read failed: {e}"))?;
         if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
             let zip64_eocd_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
-            if zip64_eocd_off + 56 > file_len {
+            let Some(z64_end) = zip64_eocd_off.checked_add(56) else {
+                return Err("zip64 EOCD offset overflow".to_string());
+            };
+            if z64_end > file_len {
                 return Err("zip64 EOCD offset out of bounds".to_string());
             }
             let mut z64 = [0u8; 56];
@@ -1215,7 +1502,10 @@ fn parse_zip_reader<R: Read + Seek>(
         }
     }
 
-    if cd_offset.saturating_add(cd_size) > file_len {
+    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
+        return Err("zip Central Directory offset overflow".to_string());
+    };
+    if cd_end > file_len {
         return Err("zip Central Directory extends past EOF".to_string());
     }
 
@@ -1330,14 +1620,21 @@ fn parse_zip_reader<R: Read + Seek>(
         if !nested_fmt.is_tar_family() && nested_fmt != ArchiveFormat::Zip {
             continue;
         }
-        if nested.uncompressed_size > max_ram_bytes || nested.compressed_size > max_ram_bytes {
+        if nested.uncompressed_size > budget.limit || nested.compressed_size > budget.limit {
             warnings.push(format!(
                 "skipped nested archive {} exceeding max_archive_ram_mb",
                 nested.entry_path
             ));
             continue;
         }
-        if nested.local_header_offset + 30 > file_len {
+        let Some(lfh_end) = nested.local_header_offset.checked_add(30) else {
+            warnings.push(format!(
+                "nested archive {} local header offset overflow",
+                nested.entry_path
+            ));
+            continue;
+        };
+        if lfh_end > file_len {
             warnings.push(format!(
                 "nested archive {} local header out of bounds",
                 nested.entry_path
@@ -1360,8 +1657,26 @@ fn parse_zip_reader<R: Read + Seek>(
         }
         let lfh_name_len = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
         let lfh_extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
-        let data_off = nested.local_header_offset + 30 + lfh_name_len + lfh_extra_len;
-        if data_off.saturating_add(nested.compressed_size) > file_len {
+        let Some(data_off) = nested
+            .local_header_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(lfh_name_len))
+            .and_then(|v| v.checked_add(lfh_extra_len))
+        else {
+            warnings.push(format!(
+                "nested archive {} data offset overflow",
+                nested.entry_path
+            ));
+            continue;
+        };
+        let Some(data_end) = data_off.checked_add(nested.compressed_size) else {
+            warnings.push(format!(
+                "nested archive {} payload offset overflow",
+                nested.entry_path
+            ));
+            continue;
+        };
+        if data_end > file_len {
             warnings.push(format!(
                 "nested archive {} payload out of bounds",
                 nested.entry_path
@@ -1372,21 +1687,35 @@ fn parse_zip_reader<R: Read + Seek>(
             .seek(SeekFrom::Start(data_off))
             .map_err(|e| format!("zip nested data seek failed: {e}"))?;
 
-        let payload = match nested.compression_method {
+        let (payload, _reservation) = match nested.compression_method {
             0 => {
-                let mut buf = Vec::with_capacity(nested.compressed_size as usize);
+                let Some(res) = budget.try_reserve(nested.compressed_size) else {
+                    warnings.push(format!(
+                        "skipped nested archive {} exceeding max_archive_ram_mb",
+                        nested.entry_path
+                    ));
+                    continue;
+                };
+                let cap = usize::try_from(nested.compressed_size)
+                    .map_err(|_| "zip nested entry size overflows usize".to_string())?;
+                let mut buf = Vec::with_capacity(cap.min(1024 * 1024));
                 reader
                     .take(nested.compressed_size)
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("zip nested stored read failed: {e}"))?;
-                buf
+                (buf, res)
             }
             8 => {
                 let limited_in = reader.take(nested.compressed_size);
                 let mut decoder = flate2::read::DeflateDecoder::new(limited_in);
                 let mut buf = Vec::new();
-                read_bounded_to_vec(&mut decoder, max_ram_bytes, &mut buf)
-                    .map_err(|e| format!("zip nested deflate failed: {e}"))?
+                match read_bounded_to_vec(&mut decoder, budget, &mut buf) {
+                    Ok((data, res)) => (data, res),
+                    Err(e) => {
+                        warnings.push(format!("nested zip {}: {e}", nested.entry_path));
+                        continue;
+                    }
+                }
             }
             other => {
                 warnings.push(format!(
@@ -1413,7 +1742,7 @@ fn parse_zip_reader<R: Read + Seek>(
                 &sub_prefix,
                 depth + 1,
                 max_nested_depth,
-                max_ram_bytes,
+                budget,
                 cancel,
                 out,
                 warnings,
@@ -1428,7 +1757,7 @@ fn parse_zip_reader<R: Read + Seek>(
                 &sub_prefix,
                 depth + 1,
                 max_nested_depth,
-                max_ram_bytes,
+                budget,
                 cancel,
                 &mut scratch,
                 out,
@@ -1481,10 +1810,11 @@ fn parse_zip64_extra(
 
 fn read_bounded_to_vec<R: Read>(
     reader: &mut R,
-    max_bytes: u64,
+    budget: &RamBudget,
     out: &mut Vec<u8>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, RamReservation), String> {
     let mut chunk = [0u8; 8192];
+    let mut reservation = budget.empty_reservation();
     loop {
         let n = reader
             .read(&mut chunk)
@@ -1492,12 +1822,12 @@ fn read_bounded_to_vec<R: Read>(
         if n == 0 {
             break;
         }
-        if (out.len() as u64).saturating_add(n as u64) > max_bytes {
+        if !reservation.try_grow(n as u64, budget.limit) {
             return Err("exceeded max_archive_ram_mb limit".to_string());
         }
         out.extend_from_slice(&chunk[..n]);
     }
-    Ok(std::mem::take(out))
+    Ok((std::mem::take(out), reservation))
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,7 +1838,7 @@ const SEVENZ_SIG: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 
 fn parse_7z_reader<R: Read + Seek>(
     reader: &mut R,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     out: &mut Vec<ParsedArchiveEntry>,
     warnings: &mut Vec<String>,
@@ -1542,20 +1872,25 @@ fn parse_7z_reader<R: Read + Seek>(
     if next_size == 0 {
         return Ok(());
     }
-    if next_size > max_ram_bytes {
+    let Some(next_res) = budget.try_reserve(next_size) else {
         return Err("7z next header exceeds max_archive_ram_mb".to_string());
-    }
+    };
     let next_abs_off = 32u64
         .checked_add(next_rel_off)
         .ok_or_else(|| "7z header offset overflow".to_string())?;
-    if next_abs_off.saturating_add(next_size) > file_len {
+    let next_end = next_abs_off
+        .checked_add(next_size)
+        .ok_or_else(|| "7z header end overflow".to_string())?;
+    if next_end > file_len {
         return Err("7z next header extends past EOF".to_string());
     }
 
+    let next_len = usize::try_from(next_size)
+        .map_err(|_| "7z next header size overflows usize".to_string())?;
     reader
         .seek(SeekFrom::Start(next_abs_off))
         .map_err(|e| format!("7z next header seek failed: {e}"))?;
-    let mut next_buf = vec![0u8; next_size as usize];
+    let mut next_buf = vec![0u8; next_len];
     reader
         .read_exact(&mut next_buf)
         .map_err(|e| format!("7z next header read failed: {e}"))?;
@@ -1566,17 +1901,14 @@ fn parse_7z_reader<R: Read + Seek>(
     let mut cur = ByteCursor::new(&next_buf);
     let prop_id = cur.read_u8()?;
     let decoded_storage: Vec<u8>;
+    let _decoded_res: Option<RamReservation>;
     let header_slice: &[u8] = match prop_id {
         0x01 => cur.rest(),
         0x17 => {
-            decoded_storage = decode_7z_encoded_header(
-                reader,
-                file_len,
-                cur.rest(),
-                max_ram_bytes,
-                cancel,
-                warnings,
-            )?;
+            let (decoded, res) =
+                decode_7z_encoded_header(reader, file_len, cur.rest(), budget, cancel, warnings)?;
+            decoded_storage = decoded;
+            _decoded_res = Some(res);
             if decoded_storage.first().copied() != Some(0x01) {
                 return Err("7z decoded header missing kHeader marker".to_string());
             }
@@ -1584,6 +1916,7 @@ fn parse_7z_reader<R: Read + Seek>(
         }
         other => return Err(format!("unexpected 7z root property 0x{other:02x}")),
     };
+    let _next_res = next_res;
 
     parse_7z_kheader(header_slice, out)
 }
@@ -1615,10 +1948,10 @@ fn decode_7z_encoded_header<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
     streams_bytes: &[u8],
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     _warnings: &mut Vec<String>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, RamReservation), String> {
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".to_string());
     }
@@ -1637,19 +1970,29 @@ fn decode_7z_encoded_header<R: Read + Seek>(
         .folder_unpack_sizes
         .first()
         .ok_or_else(|| "7z encoded header missing unpack size".to_string())?;
-    if pack_size > max_ram_bytes || unpack_size > max_ram_bytes {
+    let Some(_pack_res) = budget.try_reserve(pack_size) else {
         return Err("7z encoded header exceeds max_archive_ram_mb".to_string());
-    }
+    };
+    let Some(unpack_res) = budget.try_reserve(unpack_size) else {
+        return Err("7z encoded header exceeds max_archive_ram_mb".to_string());
+    };
     let abs_pos = 32u64
         .checked_add(info.pack_pos)
         .ok_or_else(|| "7z encoded header pack_pos overflow".to_string())?;
-    if abs_pos.saturating_add(pack_size) > file_len {
+    let abs_end = abs_pos
+        .checked_add(pack_size)
+        .ok_or_else(|| "7z encoded header end overflow".to_string())?;
+    if abs_end > file_len {
         return Err("7z encoded header extends past EOF".to_string());
     }
+    let pack_len = usize::try_from(pack_size)
+        .map_err(|_| "7z encoded header pack_size overflows usize".to_string())?;
+    let unpack_len = usize::try_from(unpack_size)
+        .map_err(|_| "7z encoded header unpack_size overflows usize".to_string())?;
     reader
         .seek(SeekFrom::Start(abs_pos))
         .map_err(|e| format!("7z encoded header seek failed: {e}"))?;
-    let mut packed = vec![0u8; pack_size as usize];
+    let mut packed = vec![0u8; pack_len];
     reader
         .read_exact(&mut packed)
         .map_err(|e| format!("7z encoded header read failed: {e}"))?;
@@ -1664,10 +2007,10 @@ fn decode_7z_encoded_header<R: Read + Seek>(
             combined.extend_from_slice(&coder.props[..5]);
             combined.extend_from_slice(&packed);
             let mut input = Cursor::new(combined.as_slice());
-            let mut out = LimitedVecWriter::new(max_ram_bytes as usize);
+            let mut out = LimitedVecWriter::new(unpack_len);
             let opts = lzma_rs::decompress::Options {
                 unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(unpack_size)),
-                memlimit: Some(max_ram_bytes as usize),
+                memlimit: Some(unpack_len),
                 allow_incomplete: false,
             };
             lzma_rs::lzma_decompress_with_options(&mut input, &mut out, &opts)
@@ -1676,7 +2019,7 @@ fn decode_7z_encoded_header<R: Read + Seek>(
         }
         [0x21] => {
             let mut input = Cursor::new(packed.as_slice());
-            let mut out = LimitedVecWriter::new(max_ram_bytes as usize);
+            let mut out = LimitedVecWriter::new(unpack_len);
             lzma_rs::lzma2_decompress(&mut input, &mut out)
                 .map_err(|e| format!("7z LZMA2 header decode failed: {e}"))?;
             out.buf
@@ -1694,7 +2037,7 @@ fn decode_7z_encoded_header<R: Read + Seek>(
     {
         return Err("7z decoded header CRC mismatch".to_string());
     }
-    Ok(decompressed)
+    Ok((decompressed, unpack_res))
 }
 
 struct LimitedVecWriter {
@@ -1746,7 +2089,7 @@ fn parse_7z_kheader(bytes: &[u8], out: &mut Vec<ParsedArchiveEntry>) -> Result<(
                     if p == 0x00 {
                         break;
                     }
-                    let sz = cur.read_7z_number()? as usize;
+                    let sz = cur.read_7z_usize("archive property size")?;
                     cur.skip(sz)?;
                 }
             }
@@ -1760,18 +2103,27 @@ fn parse_7z_kheader(bytes: &[u8], out: &mut Vec<ParsedArchiveEntry>) -> Result<(
             }
             0x05 => {
                 // kFilesInfo
-                let num_files = cur.read_7z_number()? as usize;
-                empty_stream_flags = vec![false; num_files];
+                let num_files = cur.read_7z_usize("num_files")?;
+                if num_files > MAX_7Z_HEADER_COUNT {
+                    return Err(format!(
+                        "7z num_files exceeds limit ({num_files} > {MAX_7Z_HEADER_COUNT})"
+                    ));
+                }
+                if num_files > cur.remaining().saturating_mul(8) {
+                    return Err(format!(
+                        "7z num_files ({num_files}) exceeds remaining header bytes ({})",
+                        cur.remaining()
+                    ));
+                }
                 let mut empty_count = 0usize;
                 let mut anti_empty_bits: Vec<bool> = Vec::new();
-                file_names = vec![String::new(); num_files];
 
                 loop {
                     let fprop = cur.read_u8()?;
                     if fprop == 0x00 {
                         break;
                     }
-                    let prop_size = cur.read_7z_number()? as usize;
+                    let prop_size = cur.read_7z_usize("file property size")?;
                     let prop_data = cur.take_slice(prop_size)?;
                     let mut sub = ByteCursor::new(prop_data);
                     match fprop {
@@ -1794,6 +2146,13 @@ fn parse_7z_kheader(bytes: &[u8], out: &mut Vec<ParsedArchiveEntry>) -> Result<(
                                 return Err("external 7z file names unsupported".to_string());
                             }
                             let name_bytes = sub.rest();
+                            if num_files > name_bytes.len() / 2 {
+                                return Err(format!(
+                                    "7z kName payload ({} bytes) too small for {num_files} files",
+                                    name_bytes.len()
+                                ));
+                            }
+                            file_names = vec![String::new(); num_files];
                             let mut pos = 0usize;
                             for slot in &mut file_names {
                                 let mut units = Vec::new();
@@ -1813,14 +2172,19 @@ fn parse_7z_kheader(bytes: &[u8], out: &mut Vec<ParsedArchiveEntry>) -> Result<(
                     }
                 }
 
-                anti_flags = vec![false; num_files];
-                let mut empty_idx = 0usize;
-                for i in 0..num_files {
-                    if empty_stream_flags[i] {
-                        if empty_idx < anti_empty_bits.len() && anti_empty_bits[empty_idx] {
-                            anti_flags[i] = true;
+                if empty_stream_flags.is_empty() && !anti_empty_bits.is_empty() {
+                    return Err("7z kAnti present without kEmptyStream".to_string());
+                }
+                if !anti_empty_bits.is_empty() {
+                    anti_flags = vec![false; num_files];
+                    let mut empty_idx = 0usize;
+                    for i in 0..empty_stream_flags.len().min(num_files) {
+                        if empty_stream_flags[i] {
+                            if empty_idx < anti_empty_bits.len() && anti_empty_bits[empty_idx] {
+                                anti_flags[i] = true;
+                            }
+                            empty_idx += 1;
                         }
-                        empty_idx += 1;
                     }
                 }
             }
@@ -1871,13 +2235,23 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
             0x06 => {
                 // kPackInfo
                 info.pack_pos = cur.read_7z_number()?;
-                let num_pack = cur.read_7z_number()? as usize;
+                let num_pack = cur.read_7z_usize("num_pack")?;
+                if num_pack > MAX_7Z_HEADER_COUNT || num_pack > cur.remaining().saturating_mul(8) {
+                    return Err(format!("7z num_pack out of bounds: {num_pack}"));
+                }
                 loop {
                     let p = cur.read_u8()?;
                     match p {
                         0x00 => break,
                         0x09 => {
+                            if num_pack > cur.remaining() {
+                                return Err(format!(
+                                    "7z num_pack ({num_pack}) exceeds remaining header bytes ({})",
+                                    cur.remaining()
+                                ));
+                            }
                             info.pack_sizes.clear();
+                            info.pack_sizes.reserve(num_pack);
                             for _ in 0..num_pack {
                                 info.pack_sizes.push(cur.read_7z_number()?);
                             }
@@ -1897,13 +2271,14 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                         "expected 7z kFolder (0x0B), got 0x{folder_prop:02x}"
                     ));
                 }
-                let num_folders = cur.read_7z_number()? as usize;
+                let num_folders = cur.read_7z_count(MAX_7Z_HEADER_COUNT, 1, "num_folders")?;
                 let external = cur.read_u8()?;
                 if external != 0 {
                     return Err("external 7z UnpackInfo unsupported".to_string());
                 }
+                info.folders.reserve(num_folders);
                 for _ in 0..num_folders {
-                    let num_coders = cur.read_7z_number()? as usize;
+                    let num_coders = cur.read_7z_count(MAX_7Z_HEADER_COUNT, 1, "num_coders")?;
                     let mut total_in = 0u64;
                     let mut total_out = 0u64;
                     let mut coders = Vec::with_capacity(num_coders);
@@ -1918,10 +2293,14 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                         } else {
                             (1, 1)
                         };
-                        total_in += in_s;
-                        total_out += out_s;
+                        total_in = total_in
+                            .checked_add(in_s)
+                            .ok_or_else(|| "7z coder total_in overflow".to_string())?;
+                        total_out = total_out
+                            .checked_add(out_s)
+                            .ok_or_else(|| "7z coder total_out overflow".to_string())?;
                         let props = if has_attrs {
-                            let psize = cur.read_7z_number()? as usize;
+                            let psize = cur.read_7z_usize("coder props size")?;
                             cur.take_slice(psize)?.to_vec()
                         } else {
                             Vec::new()
@@ -1929,12 +2308,20 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                         coders.push(SevenZCoder { codec_id, props });
                     }
                     let num_bind_pairs = total_out.saturating_sub(1);
+                    if num_bind_pairs > (cur.remaining() / 2) as u64 {
+                        return Err("7z num_bind_pairs exceeds remaining header bytes".to_string());
+                    }
                     for _ in 0..num_bind_pairs {
                         let _in_idx = cur.read_7z_number()?;
                         let _out_idx = cur.read_7z_number()?;
                     }
                     let num_packed_streams = total_in.saturating_sub(num_bind_pairs);
                     if num_packed_streams > 1 {
+                        if num_packed_streams > cur.remaining() as u64 {
+                            return Err(
+                                "7z num_packed_streams exceeds remaining header bytes".to_string()
+                            );
+                        }
                         for _ in 0..num_packed_streams {
                             let _ = cur.read_7z_number()?;
                         }
@@ -1952,6 +2339,10 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                     ));
                 }
                 for folder in &info.folders {
+                    if folder.total_out_streams > cur.remaining() as u64 {
+                        return Err("7z folder total_out_streams exceeds remaining header bytes"
+                            .to_string());
+                    }
                     let mut last_sz = 0u64;
                     for _ in 0..folder.total_out_streams {
                         last_sz = cur.read_7z_number()?;
@@ -1986,8 +2377,23 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                     match p {
                         0x00 => break,
                         0x0D => {
+                            let mut total_streams = 0usize;
                             for slot in &mut num_streams {
-                                *slot = cur.read_7z_number()? as usize;
+                                let s = cur.read_7z_usize("num_streams")?;
+                                if s > MAX_7Z_HEADER_COUNT {
+                                    return Err(format!(
+                                        "7z num_streams exceeds limit ({s} > {MAX_7Z_HEADER_COUNT})"
+                                    ));
+                                }
+                                total_streams = total_streams
+                                    .checked_add(s)
+                                    .ok_or_else(|| "7z total_streams overflow".to_string())?;
+                                if total_streams > MAX_7Z_HEADER_COUNT {
+                                    return Err(
+                                        "7z cumulative num_streams exceeds limit".to_string()
+                                    );
+                                }
+                                *slot = s;
                             }
                         }
                         0x09 => {
@@ -1995,6 +2401,10 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                             for (f_idx, &count) in num_streams.iter().enumerate() {
                                 if count == 0 {
                                     continue;
+                                }
+                                if count - 1 > cur.remaining() {
+                                    return Err("7z substream sizes exceed remaining header bytes"
+                                        .to_string());
                                 }
                                 let folder_total =
                                     info.folder_unpack_sizes.get(f_idx).copied().unwrap_or(0);
@@ -2014,7 +2424,12 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
                                 let has_folder_crc =
                                     info.folder_crcs.get(f_idx).copied().flatten().is_some();
                                 if count != 1 || !has_folder_crc {
-                                    num_digests += count;
+                                    num_digests = num_digests
+                                        .checked_add(count)
+                                        .ok_or_else(|| "7z num_digests overflow".to_string())?;
+                                    if num_digests > MAX_7Z_HEADER_COUNT {
+                                        return Err("7z num_digests exceeds limit".to_string());
+                                    }
                                 }
                             }
                             let digests = read_7z_digests(cur, num_digests)?;
@@ -2071,6 +2486,11 @@ fn parse_7z_streams_info(cur: &mut ByteCursor<'_>) -> Result<SevenZStreamsInfo, 
 }
 
 fn read_7z_digests(cur: &mut ByteCursor<'_>, count: usize) -> Result<Vec<Option<u32>>, String> {
+    if count > MAX_7Z_HEADER_COUNT {
+        return Err(format!(
+            "7z digest count exceeds limit ({count} > {MAX_7Z_HEADER_COUNT})"
+        ));
+    }
     if count == 0 {
         let _all_defined = cur.read_u8()?;
         return Ok(Vec::new());
@@ -2079,8 +2499,21 @@ fn read_7z_digests(cur: &mut ByteCursor<'_>, count: usize) -> Result<Vec<Option<
     let defined = if all_defined == 0 {
         cur.read_bitfield(count)?
     } else {
+        if count > cur.remaining() / 4 {
+            return Err(format!(
+                "7z digest count ({count}) exceeds remaining header bytes ({})",
+                cur.remaining()
+            ));
+        }
         vec![true; count]
     };
+    let defined_count = defined.iter().filter(|&&b| b).count();
+    if defined_count > cur.remaining() / 4 {
+        return Err(format!(
+            "7z defined digests ({defined_count}) exceed remaining header bytes ({})",
+            cur.remaining()
+        ));
+    }
     let mut out = Vec::with_capacity(count);
     for is_def in defined {
         if is_def {
@@ -2101,7 +2534,7 @@ const RAR5_SIG: [u8; 8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
 
 fn parse_rar_reader<R: Read + Seek>(
     reader: &mut R,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     out: &mut Vec<ParsedArchiveEntry>,
     warnings: &mut Vec<String>,
@@ -2122,9 +2555,9 @@ fn parse_rar_reader<R: Read + Seek>(
         .map_err(|e| format!("rar signature read failed: {e}"))?;
 
     if head_len == 8 && sig == RAR5_SIG {
-        parse_rar5_blocks(reader, file_len, max_ram_bytes, cancel, out, warnings)
+        parse_rar5_blocks(reader, file_len, budget, cancel, out, warnings)
     } else if sig[..7] == RAR4_SIG {
-        parse_rar4_blocks(reader, file_len, max_ram_bytes, cancel, out, warnings)
+        parse_rar4_blocks(reader, file_len, budget, cancel, out, warnings)
     } else {
         Err("invalid RAR signature".to_string())
     }
@@ -2133,7 +2566,7 @@ fn parse_rar_reader<R: Read + Seek>(
 fn parse_rar4_blocks<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     out: &mut Vec<ParsedArchiveEntry>,
     warnings: &mut Vec<String>,
@@ -2165,9 +2598,12 @@ fn parse_rar4_blocks<R: Read + Seek>(
         }
         if head_type == 0x74 {
             let rem_len = (head_size - 7) as usize;
-            if rem_len as u64 > max_ram_bytes || rem_len < 25 {
-                return Err("rar4 file header truncated or oversized".to_string());
+            if rem_len < 25 {
+                return Err("rar4 file header truncated".to_string());
             }
+            let Some(_hdr_res) = budget.try_reserve(rem_len as u64) else {
+                return Err("rar4 file header exceeds max_archive_ram_mb".to_string());
+            };
             let mut body = vec![0u8; rem_len];
             reader
                 .read_exact(&mut body)
@@ -2237,7 +2673,7 @@ fn parse_rar4_blocks<R: Read + Seek>(
 fn parse_rar5_blocks<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     out: &mut Vec<ParsedArchiveEntry>,
     warnings: &mut Vec<String>,
@@ -2255,15 +2691,25 @@ fn parse_rar5_blocks<R: Read + Seek>(
             .read_exact(&mut crc_buf)
             .map_err(|e| format!("rar5 crc read failed: {e}"))?;
         let (header_size, vint_len) = read_vint_from_reader(reader)?;
-        if header_size == 0 || header_size > max_ram_bytes {
+        if header_size == 0 {
             return Err("rar5 invalid header size".to_string());
         }
-        let body_start = pos + 4 + vint_len as u64;
-        if body_start.saturating_add(header_size) > file_len {
+        let Some(_hdr_res) = budget.try_reserve(header_size) else {
+            return Err("rar5 header exceeds max_archive_ram_mb".to_string());
+        };
+        let hdr_len = usize::try_from(header_size)
+            .map_err(|_| "rar5 header size overflows usize".to_string())?;
+        let body_start = pos
+            .checked_add(4 + vint_len as u64)
+            .ok_or_else(|| "rar5 offset overflow".to_string())?;
+        let body_end = body_start
+            .checked_add(header_size)
+            .ok_or_else(|| "rar5 header end overflow".to_string())?;
+        if body_end > file_len {
             return Err("rar5 header extends past EOF".to_string());
         }
 
-        let mut hdr = vec![0u8; header_size as usize];
+        let mut hdr = vec![0u8; hdr_len];
         reader
             .read_exact(&mut hdr)
             .map_err(|e| format!("rar5 header read failed: {e}"))?;
@@ -2300,7 +2746,9 @@ fn parse_rar5_blocks<R: Read + Seek>(
                 };
                 let _compression_info = cur.read_vint()?;
                 let _host_os = cur.read_vint()?;
-                let name_len = cur.read_vint()? as usize;
+                let name_len_u64 = cur.read_vint()?;
+                let name_len = usize::try_from(name_len_u64)
+                    .map_err(|_| "rar5 name_len overflows usize".to_string())?;
                 let name_bytes = cur.take_slice(name_len)?;
                 let is_dir = (file_flags & 0x0001) != 0;
                 let size_unknown = (file_flags & 0x0008) != 0;
@@ -2363,7 +2811,7 @@ fn index_tar_file<R: Read + Send>(
     prefix: &str,
     depth: u8,
     max_nested_depth: u8,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     buf: &mut [u8],
     out: &mut Vec<ParsedArchiveEntry>,
@@ -2376,7 +2824,7 @@ fn index_tar_file<R: Read + Send>(
             prefix,
             depth,
             max_nested_depth,
-            max_ram_bytes,
+            budget,
             cancel,
             buf,
             out,
@@ -2389,7 +2837,7 @@ fn index_tar_file<R: Read + Send>(
                 prefix,
                 depth,
                 max_nested_depth,
-                max_ram_bytes,
+                budget,
                 cancel,
                 buf,
                 out,
@@ -2403,7 +2851,7 @@ fn index_tar_file<R: Read + Send>(
                 prefix,
                 depth,
                 max_nested_depth,
-                max_ram_bytes,
+                budget,
                 cancel,
                 buf,
                 out,
@@ -2418,7 +2866,7 @@ fn index_tar_file<R: Read + Send>(
                 prefix,
                 depth,
                 max_nested_depth,
-                max_ram_bytes,
+                budget,
                 cancel,
                 buf,
                 out,
@@ -2430,7 +2878,7 @@ fn index_tar_file<R: Read + Send>(
             prefix,
             depth,
             max_nested_depth,
-            max_ram_bytes,
+            budget,
             cancel,
             buf,
             out,
@@ -2446,7 +2894,7 @@ fn stream_tar_xz<R: BufRead + Send>(
     prefix: &str,
     depth: u8,
     max_nested_depth: u8,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     buf: &mut [u8],
     out: &mut Vec<ParsedArchiveEntry>,
@@ -2481,7 +2929,7 @@ fn stream_tar_xz<R: BufRead + Send>(
             prefix,
             depth,
             max_nested_depth,
-            max_ram_bytes,
+            budget,
             cancel,
             buf,
             out,
@@ -2573,7 +3021,7 @@ fn stream_tar_entries<R: Read>(
     prefix: &str,
     depth: u8,
     max_nested_depth: u8,
-    max_ram_bytes: u64,
+    budget: &RamBudget,
     cancel: &AtomicBool,
     buf: &mut [u8],
     out: &mut Vec<ParsedArchiveEntry>,
@@ -2610,17 +3058,23 @@ fn stream_tar_entries<R: Read>(
         } else {
             None
         };
-        let capture_nested = nested_fmt.is_some() && entry_size > 0 && entry_size <= max_ram_bytes;
-        if nested_fmt.is_some() && entry_size > max_ram_bytes {
+        let mut capture_nested =
+            nested_fmt.is_some() && entry_size > 0 && entry_size <= budget.limit;
+        if nested_fmt.is_some() && entry_size > budget.limit {
             warnings.push(format!(
                 "skipped nested archive {full_entry_path} exceeding max_archive_ram_mb"
             ));
         }
 
         let mut nested_buf = if capture_nested {
-            Vec::with_capacity(entry_size as usize)
+            Vec::with_capacity(entry_size.min(1024 * 1024) as usize)
         } else {
             Vec::new()
+        };
+        let mut reservation = if capture_nested {
+            Some(budget.empty_reservation())
+        } else {
+            None
         };
         let mut hasher = crc32fast::Hasher::new();
         loop {
@@ -2635,10 +3089,17 @@ fn stream_tar_entries<R: Read>(
             }
             hasher.update(&buf[..n]);
             if capture_nested {
-                if (nested_buf.len() as u64).saturating_add(n as u64) <= max_ram_bytes {
+                if let Some(res) = reservation.as_mut()
+                    && res.try_grow(n as u64, budget.limit)
+                {
                     nested_buf.extend_from_slice(&buf[..n]);
                 } else {
-                    nested_buf.clear();
+                    nested_buf = Vec::new();
+                    reservation = None;
+                    capture_nested = false;
+                    warnings.push(format!(
+                        "skipped nested archive {full_entry_path} exceeding max_archive_ram_mb"
+                    ));
                 }
             }
         }
@@ -2663,7 +3124,7 @@ fn stream_tar_entries<R: Read>(
                     &sub_prefix,
                     depth + 1,
                     max_nested_depth,
-                    max_ram_bytes,
+                    budget,
                     cancel,
                     out,
                     warnings,
@@ -2678,7 +3139,7 @@ fn stream_tar_entries<R: Read>(
                     &sub_prefix,
                     depth + 1,
                     max_nested_depth,
-                    max_ram_bytes,
+                    budget,
                     cancel,
                     &mut sub_buf,
                     out,
@@ -2688,6 +3149,8 @@ fn stream_tar_entries<R: Read>(
                 }
             }
         }
+        drop(nested_buf);
+        drop(reservation);
     }
 
     Ok(())
@@ -2707,12 +3170,42 @@ impl<'a> ByteCursor<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn is_eof(&self) -> bool {
         self.pos >= self.data.len()
     }
 
     fn rest(&self) -> &'a [u8] {
         &self.data[self.pos..]
+    }
+
+    fn read_7z_usize(&mut self, label: &str) -> Result<usize, String> {
+        let raw = self.read_7z_number()?;
+        usize::try_from(raw).map_err(|_| format!("7z {label} overflows usize: {raw}"))
+    }
+
+    fn read_7z_count(
+        &mut self,
+        max_count: usize,
+        min_bytes_per_item: usize,
+        label: &str,
+    ) -> Result<usize, String> {
+        let count = self.read_7z_usize(label)?;
+        if count > max_count {
+            return Err(format!("7z {label} exceeds limit ({count} > {max_count})"));
+        }
+        if let Some(max_possible) = self.remaining().checked_div(min_bytes_per_item)
+            && count > max_possible
+        {
+            return Err(format!(
+                "7z {label} ({count}) exceeds remaining header bytes ({})",
+                self.remaining()
+            ));
+        }
+        Ok(count)
     }
 
     fn skip(&mut self, n: usize) -> Result<(), String> {
@@ -3538,5 +4031,129 @@ mod tests {
         assert_eq!(report.groups[0].kind, DedupeGroupKind::File);
         assert_eq!(report.groups[0].items.len(), 2);
         assert!(!report.groups[0].items[0].virtual_archive_entry);
+    }
+
+    #[test]
+    fn crafted_7z_u64_max_num_files_returns_err_without_panic_or_oom() {
+        // Construct a syntactically valid 32-byte 7z start header pointing to a small
+        // uncompressed kHeader whose kFilesInfo declares num_files = u64::MAX.
+        let kheader: Vec<u8> = vec![
+            0x01, // kHeader
+            0x05, // kFilesInfo
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, // u64::MAX in 7z variable int
+            0x00, // kEnd of kFilesInfo
+            0x00, // kEnd of kHeader
+        ];
+        let next_crc = crc32fast::hash(&kheader);
+        let mut start_hdr_body = Vec::new();
+        start_hdr_body.extend_from_slice(&0u64.to_le_bytes()); // NextHeaderOffset = 0 (at offset 32)
+        start_hdr_body.extend_from_slice(&(kheader.len() as u64).to_le_bytes());
+        start_hdr_body.extend_from_slice(&next_crc.to_le_bytes());
+        let start_crc = crc32fast::hash(&start_hdr_body);
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(&SEVENZ_SIG);
+        archive.extend_from_slice(&[0x00, 0x04]); // version
+        archive.extend_from_slice(&start_crc.to_le_bytes());
+        archive.extend_from_slice(&start_hdr_body);
+        archive.extend_from_slice(&kheader);
+
+        let budget = RamBudget::new(64 * 1024 * 1024);
+        let cancel = AtomicBool::new(false);
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut cursor = Cursor::new(archive);
+        let res = parse_7z_reader(&mut cursor, &budget, &cancel, &mut entries, &mut warnings);
+        assert!(res.is_err(), "expected Err on crafted u64::MAX num_files");
+    }
+
+    #[test]
+    fn crafted_zip64_overflow_offsets_return_err_or_warning_without_panic() {
+        // Case A: ZIP64 Locator with zip64_eocd_off = u64::MAX - 10.
+        let mut zip_eocd_overflow = Vec::new();
+        // ZIP64 EOCD Locator (20 bytes)
+        zip_eocd_overflow.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        zip_eocd_overflow.extend_from_slice(&0u32.to_le_bytes());
+        zip_eocd_overflow.extend_from_slice(&(u64::MAX - 10).to_le_bytes());
+        zip_eocd_overflow.extend_from_slice(&1u32.to_le_bytes());
+        // EOCD (22 bytes)
+        zip_eocd_overflow.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        zip_eocd_overflow.extend_from_slice(&[0u8; 18]);
+
+        let budget = RamBudget::new(64 * 1024 * 1024);
+        let cancel = AtomicBool::new(false);
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut cursor_a = Cursor::new(zip_eocd_overflow);
+        let res_a = parse_zip_reader(
+            &mut cursor_a,
+            "",
+            0,
+            1,
+            &budget,
+            &cancel,
+            &mut entries,
+            &mut warnings,
+        );
+        assert!(res_a.is_err(), "expected Err on overflowing zip64_eocd_off");
+
+        // Case B: Central Directory nested archive entry with ZIP64 local_header_offset = u64::MAX - 5.
+        let mut zip_lfh_overflow = Vec::new();
+        let name = b"nested.zip";
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes()); // ZIP64 extra tag
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra.extend_from_slice(&(u64::MAX - 5).to_le_bytes());
+
+        let cd_off = zip_lfh_overflow.len() as u32;
+        zip_lfh_overflow.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        zip_lfh_overflow.extend_from_slice(&45u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&45u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u32.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&10u32.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&10u32.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u32.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(name);
+        zip_lfh_overflow.extend_from_slice(&extra);
+        let cd_size = (zip_lfh_overflow.len() as u32) - cd_off;
+
+        zip_lfh_overflow.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&1u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&1u16.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&cd_size.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&cd_off.to_le_bytes());
+        zip_lfh_overflow.extend_from_slice(&0u16.to_le_bytes());
+
+        entries.clear();
+        warnings.clear();
+        let mut cursor_b = Cursor::new(zip_lfh_overflow);
+        parse_zip_reader(
+            &mut cursor_b,
+            "",
+            0,
+            1,
+            &budget,
+            &cancel,
+            &mut entries,
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("offset overflow")),
+            "expected overflow warning, got: {warnings:?}"
+        );
     }
 }

@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS archive_entries (
     depth INTEGER NOT NULL,
     PRIMARY KEY (archive_path, entry_path)
 );
-CREATE INDEX IF NOT EXISTS idx_archive_entries_path ON archive_entries(archive_path);
+DROP INDEX IF EXISTS idx_archive_entries_path;
 
 CREATE TABLE IF NOT EXISTS media_signatures (
     path TEXT NOT NULL,
@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS media_signatures (
     corrupt_reason TEXT,
     PRIMARY KEY (path, kind, hash_type, hash_bits)
 );
-CREATE INDEX IF NOT EXISTS idx_media_signatures_path ON media_signatures(path);
+DROP INDEX IF EXISTS idx_media_signatures_path;
 CREATE INDEX IF NOT EXISTS idx_media_signatures_kind_hash ON media_signatures(kind, hash_type, hash_bits);
 
 CREATE TABLE IF NOT EXISTS remediation_journal (
@@ -680,10 +680,12 @@ impl Database {
         algo: &str,
     ) -> Result<Option<String>, DbError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        let digest = conn
+        let mut stmt = conn.prepare_cached(
+            "SELECT digest FROM file_hashes
+             WHERE path = ?1 AND algo = ?2 AND size = ?3 AND mtime_sec = ?4 AND mtime_nsec = ?5",
+        )?;
+        let digest = stmt
             .query_row(
-                "SELECT digest FROM file_hashes
-                 WHERE path = ?1 AND algo = ?2 AND size = ?3 AND mtime_sec = ?4 AND mtime_nsec = ?5",
                 params![
                     path,
                     algo,
@@ -736,7 +738,7 @@ impl Database {
         mtime_nsec: u32,
     ) -> Result<Option<Vec<ArchiveEntryRow>>, DbError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT archive_path, archive_size, archive_mtime_sec, archive_mtime_nsec,
                     entry_path, uncompressed_size, crc32, block_offset, depth
              FROM archive_entries
@@ -784,14 +786,22 @@ impl Database {
         archive_path: &str,
         rows: &[ArchiveEntryRow],
     ) -> Result<(), DbError> {
+        self.put_cached_archive_entries_batch(&[(archive_path, rows)])
+    }
+
+    pub fn put_cached_archive_entries_batch(
+        &self,
+        batches: &[(&str, &[ArchiveEntryRow])],
+    ) -> Result<(), DbError> {
+        if batches.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM archive_entries WHERE archive_path = ?1",
-            [archive_path],
-        )?;
-        if !rows.is_empty() {
-            let mut stmt = tx.prepare(
+        {
+            let mut del_stmt =
+                tx.prepare_cached("DELETE FROM archive_entries WHERE archive_path = ?1")?;
+            let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO archive_entries (
                     archive_path, archive_size, archive_mtime_sec, archive_mtime_nsec,
                     entry_path, uncompressed_size, crc32, block_offset, depth
@@ -805,18 +815,21 @@ impl Database {
                      block_offset = excluded.block_offset,
                      depth = excluded.depth",
             )?;
-            for row in rows {
-                stmt.execute(params![
-                    archive_path,
-                    u64_to_i64(row.archive_size),
-                    row.archive_mtime_sec,
-                    i64::from(row.archive_mtime_nsec),
-                    row.entry_path,
-                    u64_to_i64(row.uncompressed_size),
-                    i64::from(row.crc32),
-                    u64_to_i64(row.block_offset),
-                    i64::from(row.depth),
-                ])?;
+            for &(archive_path, rows) in batches {
+                del_stmt.execute([archive_path])?;
+                for row in rows {
+                    ins_stmt.execute(params![
+                        archive_path,
+                        u64_to_i64(row.archive_size),
+                        row.archive_mtime_sec,
+                        i64::from(row.archive_mtime_nsec),
+                        row.entry_path,
+                        u64_to_i64(row.uncompressed_size),
+                        i64::from(row.crc32),
+                        u64_to_i64(row.block_offset),
+                        i64::from(row.depth),
+                    ])?;
+                }
             }
         }
         tx.commit()?;
@@ -833,14 +846,16 @@ impl Database {
         hash_bits: u16,
     ) -> Result<Option<MediaSignatureRow>, DbError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        let row = conn
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, mtime_ns, size, kind, hash_type, hash_bits, signature_blob,
+                    width, height, duration_ms, codec, bitrate, exif_fields,
+                    exif_timestamp, corrupt, corrupt_reason
+             FROM media_signatures
+             WHERE path = ?1 AND kind = ?2 AND hash_type = ?3 AND hash_bits = ?4
+               AND mtime_ns = ?5 AND size = ?6",
+        )?;
+        let row = stmt
             .query_row(
-                "SELECT path, mtime_ns, size, kind, hash_type, hash_bits, signature_blob,
-                        width, height, duration_ms, codec, bitrate, exif_fields,
-                        exif_timestamp, corrupt, corrupt_reason
-                 FROM media_signatures
-                 WHERE path = ?1 AND kind = ?2 AND hash_type = ?3 AND hash_bits = ?4
-                   AND mtime_ns = ?5 AND size = ?6",
                 params![
                     path,
                     kind,
