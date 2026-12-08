@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const MAX_RESPONSE_PREVIEW: usize = 256;
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn is_zero_f64(v: &f64) -> bool {
@@ -74,11 +75,13 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
         return Err("webhook URL must start with http:// or https://".to_string());
     };
 
-    let (authority, path_and_query) = match rest.find(['/', '?']) {
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
         Some(idx) => {
             let (auth, tail) = rest.split_at(idx);
             let pq = if tail.starts_with('?') {
                 format!("/{tail}")
+            } else if tail.starts_with('#') {
+                "/".to_string()
             } else {
                 tail.to_string()
             };
@@ -116,6 +119,9 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         if h.is_empty() {
             return Err("webhook URL must include a hostname".to_string());
+        }
+        if h.contains(':') {
+            return Err("invalid IPv6 host in webhook URL (must be bracketed)".to_string());
         }
         let port = p_str
             .parse::<u16>()
@@ -271,7 +277,11 @@ pub async fn post_json(target_url: &str, payload: &AlertPayload) -> Result<(), S
     );
 
     tokio::time::timeout(WEBHOOK_TIMEOUT, async {
-        let addr = format!("{}:{}", parsed.host, parsed.port);
+        let addr = if parsed.host.contains(':') {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
         let tcp = TcpStream::connect(&addr)
             .await
             .map_err(|e| format!("webhook connect failed: {e}"))?;
@@ -323,20 +333,11 @@ pub async fn post_json(target_url: &str, payload: &AlertPayload) -> Result<(), S
 
 async fn read_http_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| format!("webhook read failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() >= 16 * 1024 {
-            break;
-        }
-    }
+    let mut limited = stream.take(MAX_RESPONSE_BYTES);
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("webhook read failed: {e}"))?;
     Ok(buf)
 }
 
@@ -463,5 +464,49 @@ mod tests {
         snap.volume_info = None;
         let (reasons2, _, _) = evaluate(&cfg, &snap, None);
         assert!(reasons2.is_empty());
+    }
+
+    #[test]
+    fn parses_ipv6_literals_and_strips_fragments() {
+        let p1 = parse_http_url("http://[::1]:8080/hook?a=1#frag").unwrap();
+        assert_eq!(p1.host, "::1");
+        assert_eq!(p1.port, 8080);
+        assert_eq!(p1.host_header, "[::1]:8080");
+        assert_eq!(p1.path_and_query, "/hook?a=1");
+
+        let p2 = parse_http_url("https://[::1]#only-frag").unwrap();
+        assert!(p2.is_https);
+        assert_eq!(p2.host, "::1");
+        assert_eq!(p2.port, 443);
+        assert_eq!(p2.host_header, "[::1]");
+        assert_eq!(p2.path_and_query, "/");
+
+        let p3 = parse_http_url("http://example.com?q=1#sec").unwrap();
+        assert_eq!(p3.path_and_query, "/?q=1");
+
+        assert!(parse_http_url("http://::1/hook").is_err());
+    }
+
+    #[tokio::test]
+    async fn read_http_response_is_bounded_and_ipv6_post_succeeds() {
+        let oversized = vec![b'x'; 256 * 1024];
+        let mut cursor = std::io::Cursor::new(oversized);
+        let read_back = read_http_response(&mut cursor).await.unwrap();
+        assert_eq!(read_back.len(), MAX_RESPONSE_BYTES as usize);
+
+        if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+            let url = format!("http://{addr}/hook#frag");
+            send_test(&url).await.unwrap();
+            srv.await.unwrap();
+        }
     }
 }

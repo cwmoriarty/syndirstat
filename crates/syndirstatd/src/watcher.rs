@@ -7,10 +7,12 @@ use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
 };
 use syndirstat_core::db::Database;
+use syndirstat_core::volumes::lexical_clean;
 use tokio::sync::mpsc;
 
 pub struct FsWatcher {
     inner: Mutex<WatcherState>,
+    aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
 }
 
 struct WatcherState {
@@ -18,9 +20,60 @@ struct WatcherState {
     watched_roots: HashSet<PathBuf>,
 }
 
+fn resolve_canonical_for_invalidation(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let parent = path.parent()?;
+    let file_name = path.file_name()?;
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(file_name))
+}
+
+fn invalidate_event_paths(db: &Database, path: &Path, aliases: &[(PathBuf, PathBuf)]) {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    let lexical = lexical_clean(path);
+    candidates.push(lexical.clone());
+    if let Some(canon) = resolve_canonical_for_invalidation(path) {
+        if canon != lexical {
+            candidates.push(canon.clone());
+        }
+        for (canon_root, lex_root) in aliases {
+            if let Ok(rel) = canon.strip_prefix(canon_root) {
+                let mapped = if rel.as_os_str().is_empty() {
+                    lex_root.clone()
+                } else {
+                    lex_root.join(rel)
+                };
+                if !candidates.contains(&mapped) {
+                    candidates.push(mapped);
+                }
+            }
+        }
+    }
+    for (canon_root, lex_root) in aliases {
+        if let Ok(rel) = lexical.strip_prefix(lex_root) {
+            let mapped = if rel.as_os_str().is_empty() {
+                canon_root.clone()
+            } else {
+                canon_root.join(rel)
+            };
+            if !candidates.contains(&mapped) {
+                candidates.push(mapped);
+            }
+        }
+    }
+    for candidate in candidates {
+        let s = candidate.to_string_lossy();
+        let _ = db.invalidate_path_prefix(&s);
+    }
+}
+
 impl FsWatcher {
     pub fn start(db: Arc<Database>) -> Arc<Self> {
         let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+        let aliases = Arc::new(Mutex::new(Vec::<(PathBuf, PathBuf)>::new()));
+        let aliases_for_task = Arc::clone(&aliases);
 
         let watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
@@ -63,9 +116,13 @@ impl FsWatcher {
                 }
 
                 let db_ref = Arc::clone(&db);
-                let path_str = path.to_string_lossy().into_owned();
+                let aliases_ref = Arc::clone(&aliases_for_task);
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = db_ref.invalidate_path_prefix(&path_str);
+                    let alias_snapshot = aliases_ref
+                        .lock()
+                        .expect("watcher aliases mutex poisoned")
+                        .clone();
+                    invalidate_event_paths(&db_ref, &path, &alias_snapshot);
                 })
                 .await;
             }
@@ -76,13 +133,22 @@ impl FsWatcher {
                 watcher,
                 watched_roots: HashSet::new(),
             }),
+            aliases,
         })
     }
 
     /// Registers `path` with the OS watcher. Gracefully logs and continues if OS watch limits
     /// (`ENOSPC` / `max_user_watches`) or permissions prevent watching.
     pub fn watch_path(&self, path: &Path) {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let lexical = lexical_clean(path);
+        let canonical = path.canonicalize().unwrap_or_else(|_| lexical.clone());
+        if canonical != lexical {
+            let mut alias_guard = self.aliases.lock().expect("watcher aliases mutex poisoned");
+            let pair = (canonical.clone(), lexical);
+            if !alias_guard.contains(&pair) {
+                alias_guard.push(pair);
+            }
+        }
         let mut guard = self.inner.lock().expect("watcher mutex poisoned");
         if guard.watched_roots.contains(&canonical) {
             return;
@@ -174,6 +240,60 @@ mod tests {
         assert!(
             invalidated,
             "cached hash should be invalidated on file modification"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalidate_event_paths_clears_both_lexical_and_canonical_symlink_entries() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let real_root = dir.path().join("real_root");
+        let link_root = dir.path().join("link_root");
+        fs::create_dir_all(&db_dir).unwrap();
+        fs::create_dir_all(&real_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let db = Database::new_unchecked_for_test(&db_dir).unwrap();
+        let real_file = real_root.join("photo.jpg");
+        let link_file = link_root.join("photo.jpg");
+        fs::write(&real_file, b"abc").unwrap();
+
+        let canon_file = real_file.canonicalize().unwrap();
+        let canon_str = canon_file.to_string_lossy().into_owned();
+        let link_str = link_file.to_string_lossy().into_owned();
+        db.put_cached_hashes(&[
+            CachedHashRow {
+                path: canon_str.clone(),
+                size: 3,
+                mtime_sec: 100,
+                mtime_nsec: 0,
+                algo: "blake3".into(),
+                digest: "1111".into(),
+            },
+            CachedHashRow {
+                path: link_str.clone(),
+                size: 3,
+                mtime_sec: 100,
+                mtime_nsec: 0,
+                algo: "blake3".into(),
+                digest: "2222".into(),
+            },
+        ])
+        .unwrap();
+
+        let canon_root = real_root.canonicalize().unwrap();
+        invalidate_event_paths(&db, &link_file, &[(canon_root, link_root.clone())]);
+
+        assert!(
+            db.get_cached_hash(&canon_str, 3, 100, 0, "blake3")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.get_cached_hash(&link_str, 3, 100, 0, "blake3")
+                .unwrap()
+                .is_none()
         );
     }
 }

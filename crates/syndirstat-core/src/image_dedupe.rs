@@ -1480,6 +1480,51 @@ fn apply_exif_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
     }
 }
 
+/// Decodes `bytes` according to `path`'s extension (applying EXIF orientation),
+/// resizes down to fit within `max_dim` (clamped `64..=2048`), and encodes a
+/// JPEG (for JPEG inputs) or PNG preview with its matching MIME type.
+pub fn render_oriented_image_preview(
+    bytes: &[u8],
+    path: &Path,
+    max_dim: u32,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let codec =
+        ImageCodecKind::from_path(path).ok_or_else(|| "unsupported image extension".to_string())?;
+    let exif_info = parse_exif_metadata(bytes);
+    let defect_hint = if codec == ImageCodecKind::Jpeg {
+        inspect_jpeg_header_and_eoi(bytes)
+    } else {
+        None
+    };
+    let mut img = decode_image_with_fallback(bytes, codec, defect_hint.as_deref())?;
+    if exif_info.orientation > 1 {
+        img = apply_exif_orientation(img, exif_info.orientation);
+    }
+    let clamped_dim = max_dim.clamp(64, 2048);
+    if img.width() > clamped_dim || img.height() > clamped_dim {
+        img = img.resize(clamped_dim, clamped_dim, FilterType::Triangle);
+    }
+
+    let mut out = Vec::new();
+    if codec == ImageCodecKind::Jpeg {
+        let rgb = img.to_rgb8();
+        let mut cursor = Cursor::new(&mut out);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 85);
+        rgb.write_with_encoder(enc)
+            .map_err(|e| format!("jpeg encode failed: {e}"))?;
+        Ok((out, "image/jpeg"))
+    } else {
+        let mut cursor = Cursor::new(&mut out);
+        if img.write_to(&mut cursor, image::ImageFormat::Png).is_err() {
+            out.clear();
+            let rgba = DynamicImage::ImageRgba8(img.to_rgba8());
+            rgba.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+                .map_err(|e| format!("png encode failed: {e}"))?;
+        }
+        Ok((out, "image/png"))
+    }
+}
+
 fn compute_image_signature(
     img: &DynamicImage,
     hash_type: ImageHashType,
@@ -2383,5 +2428,22 @@ mod tests {
         )
         .unwrap();
         assert!(report.groups.is_empty());
+    }
+
+    #[test]
+    fn render_oriented_image_preview_rotates_exif_and_resizes_down() {
+        let img = generate_landscape_photo(240, 120);
+        let mut jpeg_raw = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg_raw), image::ImageFormat::Jpeg)
+            .unwrap();
+        let oriented_jpeg = inject_minimal_exif_jpeg(&jpeg_raw, 6, "2026:12:07 10:00:00");
+
+        let (preview, mime) =
+            render_oriented_image_preview(&oriented_jpeg, Path::new("photo.jpg"), 64).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        let decoded = image::load_from_memory(&preview).unwrap();
+        // Original 240x120 rotated 90° clockwise becomes portrait 120x240, resized to max_dim 64 -> 32x64.
+        assert_eq!(decoded.width(), 32);
+        assert_eq!(decoded.height(), 64);
     }
 }

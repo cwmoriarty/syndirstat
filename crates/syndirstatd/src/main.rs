@@ -1,5 +1,6 @@
 mod alerts;
 mod auth;
+mod media;
 mod scheduler;
 mod server;
 mod watcher;

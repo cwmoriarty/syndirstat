@@ -105,6 +105,13 @@ impl AuthManager {
         got.len() == want.len() && bool::from(got.ct_eq(&want))
     }
 
+    pub async fn verify_async(self: &Arc<Self>, password: String) -> Result<bool, String> {
+        let auth = Arc::clone(self);
+        tokio::task::spawn_blocking(move || auth.verify(&password))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub fn set_password(&self, password: &str) -> Result<(), String> {
         if password.is_empty() {
             if let Some(ref db) = self.db {
@@ -129,6 +136,13 @@ impl AuthManager {
         *self.cred.write().expect("auth cred lock poisoned") = Some(stored);
         self.rotate_secret();
         Ok(())
+    }
+
+    pub async fn set_password_async(self: &Arc<Self>, password: String) -> Result<(), String> {
+        let auth = Arc::clone(self);
+        tokio::task::spawn_blocking(move || auth.set_password(&password))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     fn rotate_secret(&self) {
@@ -376,5 +390,21 @@ mod tests {
         assert!(!auth.is_locked_out("10.0.0.6"));
         auth.clear_failures("10.0.0.5");
         assert!(!auth.is_locked_out("10.0.0.5"));
+    }
+
+    #[tokio::test]
+    async fn async_pbkdf2_wrappers_set_and_verify_password() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+        let auth = Arc::new(AuthManager::new(Some(db)));
+        auth.set_password_async("async-secret-42".to_string())
+            .await
+            .unwrap();
+        assert!(
+            auth.verify_async("async-secret-42".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(!auth.verify_async("wrong".to_string()).await.unwrap());
     }
 }

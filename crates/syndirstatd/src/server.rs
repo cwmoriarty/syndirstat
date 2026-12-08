@@ -21,11 +21,14 @@ use futures_util::stream;
 use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::json;
+use syndirstat_core::archive::find_archive_duplicates;
 use syndirstat_core::db::{Database, DbError};
 use syndirstat_core::dedupe::find_exact_duplicates;
+use syndirstat_core::image_dedupe::find_image_duplicates;
 use syndirstat_core::models::{
-    AppSettings, DedupeGroupKind, DedupeProgress, DuplicateReport, ExactDedupeParams, HashAlgo,
-    ScanOptions, ScanSchedule, ScanSnapshot, SnapshotSummary, now_unix_secs, unix_to_rfc3339,
+    AppSettings, ArchiveDedupeParams, DedupeGroupKind, DedupeMode, DedupeProgress, DuplicateReport,
+    ExactDedupeParams, HashAlgo, ImageDedupeParams, ScanOptions, ScanSchedule, ScanSnapshot,
+    SnapshotSummary, VideoDedupeParams, now_unix_secs, unix_to_rfc3339,
 };
 use syndirstat_core::platform::{PlatformOps, PoolInfo, RealPlatform};
 use syndirstat_core::remediate::{
@@ -34,13 +37,15 @@ use syndirstat_core::remediate::{
 };
 use syndirstat_core::scanner::{ScanError, Scanner};
 use syndirstat_core::tree_json::{MAX_CHILDREN_PER_DIR, write_snapshot_json};
-use syndirstat_core::volumes::discover_volumes;
+use syndirstat_core::video_dedupe::find_video_duplicates;
+use syndirstat_core::volumes::{discover_volumes, lexical_clean};
 use tokio::sync::{broadcast, watch};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::alerts;
 use crate::auth::{AuthManager, MIN_PASSWORD_LEN, client_ip_from_request};
+use crate::media;
 use crate::scheduler::{Scheduler, compute_next_run};
 use crate::watcher::FsWatcher;
 
@@ -57,12 +62,23 @@ pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     pub watcher: Option<Arc<FsWatcher>>,
     pub web_dir: Option<PathBuf>,
+    pub base_scan_roots: Vec<PathBuf>,
+    pub active_scan_root: Arc<Mutex<Option<PathBuf>>>,
     pub version: String,
     pub dedupe_active: AtomicBool,
     pub dedupe_cancel: Arc<AtomicBool>,
     pub dedupe_progress: Mutex<DedupeProgress>,
     pub dedupe_tx: broadcast::Sender<DedupeProgress>,
     pub latest_dedupe: Mutex<Option<DuplicateReport>>,
+}
+
+fn parse_env_scan_roots() -> Vec<PathBuf> {
+    let Some(raw) = std::env::var_os("SYNDIRSTAT_SCAN_ROOTS") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&raw)
+        .filter(|p| p.is_absolute())
+        .collect()
 }
 
 impl AppState {
@@ -82,6 +98,8 @@ impl AppState {
         let db_for_sched = Arc::clone(&db);
         let scanner_for_sched = Arc::clone(&scanner);
         let watcher_for_sched = watcher.clone();
+        let active_scan_root = Arc::new(Mutex::new(None));
+        let active_root_for_sched = Arc::clone(&active_scan_root);
         let scheduler = Scheduler::new(
             Arc::clone(&db),
             Arc::clone(&scanner),
@@ -89,8 +107,9 @@ impl AppState {
                 let db_c = Arc::clone(&db_for_sched);
                 let sc_c = Arc::clone(&scanner_for_sched);
                 let wt_c = watcher_for_sched.clone();
+                let ar_c = Arc::clone(&active_root_for_sched);
                 Box::pin(async move {
-                    execute_scan_task(db_c, sc_c, wt_c, target_path, None, true).await
+                    execute_scan_task(db_c, sc_c, wt_c, ar_c, target_path, None, true).await
                 })
             }),
         );
@@ -102,6 +121,8 @@ impl AppState {
             scheduler,
             watcher,
             web_dir,
+            base_scan_roots: parse_env_scan_roots(),
+            active_scan_root,
             version: version.into(),
             dedupe_active: AtomicBool::new(false),
             dedupe_cancel: Arc::new(AtomicBool::new(false)),
@@ -158,6 +179,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/duplicates/events", get(handle_duplicates_events))
         .route("/api/duplicates/cancel", post(handle_duplicates_cancel))
         .route("/api/duplicates/rank", post(handle_duplicates_rank))
+        .route(
+            "/api/media/capabilities",
+            get(media::handle_media_capabilities),
+        )
+        .route("/api/media/image", get(media::handle_media_image))
+        .route("/api/media/video", get(media::handle_media_video))
         .route("/api/remediate/plan", post(handle_remediate_plan))
         .route("/api/remediate/execute", post(handle_remediate_execute))
         .route("/api/remediate/journal", get(handle_remediate_journal))
@@ -176,29 +203,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(security_headers_middleware))
 }
 
-fn lexical_clean(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !path.is_absolute() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (
         status,
         axum::Json(json!({
@@ -313,8 +318,11 @@ async fn auth_middleware(
 
 async fn gzip_middleware(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    let wants_gzip = path != "/api/scan/events"
+    let wants_gzip = *req.method() != Method::HEAD
+        && path != "/api/scan/events"
         && path != "/api/duplicates/events"
+        && !path.starts_with("/api/media/")
+        && path != "/api/media"
         && req
             .headers()
             .get(header::ACCEPT_ENCODING)
@@ -460,7 +468,12 @@ async fn handle_auth_login(State(state): State<Arc<AppState>>, req: Request<Body
         password: String::new(),
     });
 
-    if !state.auth.verify(&parsed.password) {
+    let valid = state
+        .auth
+        .verify_async(parsed.password)
+        .await
+        .unwrap_or(false);
+    if !valid {
         state.auth.record_failure(&ip);
         tokio::time::sleep(Duration::from_millis(300)).await;
         return api_error(StatusCode::UNAUTHORIZED, "Incorrect password");
@@ -506,7 +519,17 @@ async fn handle_auth_password(State(state): State<Arc<AppState>>, req: Request<B
                 "Too many attempts. Try again in a minute.",
             );
         }
-        if !state.auth.is_authenticated(&headers) || !state.auth.verify(&parsed.current_password) {
+        let authenticated = state.auth.is_authenticated(&headers);
+        let current_ok = if authenticated {
+            state
+                .auth
+                .verify_async(parsed.current_password.clone())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !current_ok {
             state.auth.record_failure(&ip);
             return api_error(StatusCode::UNAUTHORIZED, "Current password is incorrect");
         }
@@ -520,7 +543,11 @@ async fn handle_auth_password(State(state): State<Arc<AppState>>, req: Request<B
         );
     }
 
-    if let Err(err) = state.auth.set_password(&parsed.new_password) {
+    if let Err(err) = state
+        .auth
+        .set_password_async(parsed.new_password.clone())
+        .await
+    {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -554,10 +581,21 @@ async fn execute_scan_task(
     db: Arc<Database>,
     scanner: Arc<Scanner>,
     watcher: Option<Arc<FsWatcher>>,
+    active_scan_root: Arc<Mutex<Option<PathBuf>>>,
     target_path: PathBuf,
     opts_override: Option<ScanOptions>,
     scheduled: bool,
 ) -> Result<(), String> {
+    struct ActiveRootGuard(Arc<Mutex<Option<PathBuf>>>);
+    impl Drop for ActiveRootGuard {
+        fn drop(&mut self) {
+            *self.0.lock().expect("active_scan_root mutex poisoned") = None;
+        }
+    }
+    *active_scan_root
+        .lock()
+        .expect("active_scan_root mutex poisoned") = Some(target_path.clone());
+    let _active_root_guard = ActiveRootGuard(active_scan_root);
     let settings = {
         let db_c = Arc::clone(&db);
         tokio::task::spawn_blocking(move || db_c.get_settings())
@@ -730,8 +768,18 @@ async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
     let db = Arc::clone(&state.db);
     let scanner = Arc::clone(&state.scanner);
     let watcher = state.watcher.clone();
+    let active_scan_root = Arc::clone(&state.active_scan_root);
     tokio::spawn(async move {
-        let _ = execute_scan_task(db, scanner, watcher, clean_path, opts_override, false).await;
+        let _ = execute_scan_task(
+            db,
+            scanner,
+            watcher,
+            active_scan_root,
+            clean_path,
+            opts_override,
+            false,
+        )
+        .await;
     });
 
     axum::Json(json!({
@@ -1511,7 +1559,9 @@ fn collect_pools(root_path: &str) -> Vec<PoolInfo> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct DuplicatesRequest {
+    #[serde(alias = "scan_id")]
     snapshot_id: Option<String>,
+    #[serde(alias = "path")]
     scope_path: Option<String>,
     #[serde(alias = "min_size_bytes")]
     min_size: Option<u64>,
@@ -1521,6 +1571,10 @@ struct DuplicatesRequest {
     detect_shared_extents: Option<bool>,
     xattr_cache: Option<bool>,
     keep_policy: Option<KeepPolicy>,
+    mode: DedupeMode,
+    image_params: Option<ImageDedupeParams>,
+    video_params: Option<VideoDedupeParams>,
+    archive_params: Option<ArchiveDedupeParams>,
 }
 
 async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -1571,32 +1625,135 @@ async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> R
     let _active_guard = DedupeActiveGuard(Arc::clone(&state));
     state.dedupe_cancel.store(false, Ordering::Release);
 
-    let defaults = ExactDedupeParams::default();
-    let params = ExactDedupeParams {
-        scope_path: req.scope_path,
-        min_size: req.min_size.unwrap_or(defaults.min_size),
-        hash_algo: req.hash_algo.unwrap_or(defaults.hash_algo),
-        ignore_eadir: req.ignore_eadir.unwrap_or(defaults.ignore_eadir),
-        include_recycle: req.include_recycle.unwrap_or(defaults.include_recycle),
-        detect_shared_extents: req
-            .detect_shared_extents
-            .unwrap_or(defaults.detect_shared_extents),
-        xattr_cache: req.xattr_cache.unwrap_or(defaults.xattr_cache),
-    };
-    let policy = req.keep_policy.unwrap_or_default();
+    let policy = req.keep_policy.clone().unwrap_or_default();
+    let mode = req.mode;
 
     let state_for_task = Arc::clone(&state);
     let cancel = Arc::clone(&state.dedupe_cancel);
     let db = Arc::clone(&state.db);
 
     let res = tokio::task::spawn_blocking(move || {
-        find_exact_duplicates(&cancel, &snap, &params, Some(&db), &RealPlatform, |prog| {
+        let on_progress = |prog: DedupeProgress| {
             *state_for_task
                 .dedupe_progress
                 .lock()
                 .expect("dedupe progress lock poisoned") = prog.clone();
             let _ = state_for_task.dedupe_tx.send(prog);
-        })
+        };
+        match mode {
+            DedupeMode::Exact => {
+                let defaults = ExactDedupeParams::default();
+                let params = ExactDedupeParams {
+                    scope_path: req.scope_path,
+                    min_size: req.min_size.unwrap_or(defaults.min_size),
+                    hash_algo: req.hash_algo.unwrap_or(defaults.hash_algo),
+                    ignore_eadir: req.ignore_eadir.unwrap_or(defaults.ignore_eadir),
+                    include_recycle: req.include_recycle.unwrap_or(defaults.include_recycle),
+                    detect_shared_extents: req
+                        .detect_shared_extents
+                        .unwrap_or(defaults.detect_shared_extents),
+                    xattr_cache: req.xattr_cache.unwrap_or(defaults.xattr_cache),
+                };
+                find_exact_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+            DedupeMode::Image => {
+                let had_sub = req.image_params.is_some();
+                let mut params = req.image_params.unwrap_or_default();
+                if params.scope_path.is_none() {
+                    params.scope_path = req.scope_path;
+                }
+                if !had_sub {
+                    if let Some(ms) = req.min_size {
+                        params.min_size = ms;
+                    }
+                    if let Some(ig) = req.ignore_eadir {
+                        params.ignore_eadir = ig;
+                    }
+                    if let Some(ir) = req.include_recycle {
+                        params.include_recycle = ir;
+                    }
+                } else if params.min_size == 0
+                    && let Some(ms) = req.min_size
+                {
+                    params.min_size = ms;
+                }
+                find_image_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+            DedupeMode::Video => {
+                let had_sub = req.video_params.is_some();
+                let mut params = req.video_params.unwrap_or_default();
+                if params.scope_path.is_none() {
+                    params.scope_path = req.scope_path;
+                }
+                if !had_sub {
+                    if let Some(ms) = req.min_size {
+                        params.min_size = ms;
+                    }
+                    if let Some(ig) = req.ignore_eadir {
+                        params.ignore_eadir = ig;
+                    }
+                    if let Some(ir) = req.include_recycle {
+                        params.include_recycle = ir;
+                    }
+                } else if params.min_size == 0
+                    && let Some(ms) = req.min_size
+                {
+                    params.min_size = ms;
+                }
+                find_video_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+            DedupeMode::Archive => {
+                let had_sub = req.archive_params.is_some();
+                let mut params = req.archive_params.unwrap_or_default();
+                if params.scope_path.is_none() {
+                    params.scope_path = req.scope_path;
+                }
+                if !had_sub {
+                    if let Some(ms) = req.min_size {
+                        params.min_size = ms;
+                    }
+                    if let Some(ig) = req.ignore_eadir {
+                        params.ignore_eadir = ig;
+                    }
+                    if let Some(ir) = req.include_recycle {
+                        params.include_recycle = ir;
+                    }
+                } else if params.min_size == ArchiveDedupeParams::default().min_size
+                    && let Some(ms) = req.min_size
+                {
+                    params.min_size = ms;
+                }
+                find_archive_duplicates(
+                    &cancel,
+                    &snap,
+                    &params,
+                    Some(&db),
+                    &RealPlatform,
+                    on_progress,
+                )
+            }
+        }
     })
     .await;
 
@@ -3039,5 +3196,618 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(saved["settings"]["treemap_color_by"], "class");
+    }
+
+    fn url_encode_query_value(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn test_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&test_crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        let mut png = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(2); // RGB
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+
+        let mut raw_rows = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+        for y in 0..height {
+            raw_rows.push(0); // filter none
+            let fy = y as f32 / height.max(1) as f32;
+            for x in 0..width {
+                let fx = x as f32 / width.max(1) as f32;
+                let (r, g, b) = if fy < 0.45 {
+                    let dx = fx - 0.72;
+                    let dy = fy - 0.20;
+                    if dx * dx + dy * dy < 0.008 {
+                        (255, 242, 160)
+                    } else {
+                        (
+                            (70.0 + 70.0 * fx) as u8,
+                            (130.0 + 60.0 * (1.0 - fy)) as u8,
+                            (210.0 + 35.0 * (1.0 - fy)) as u8,
+                        )
+                    }
+                } else if fy < 0.65 {
+                    let ridge = 0.45 + 0.14 * ((fx * 9.0).sin() * 0.5 + 0.5);
+                    if fy < ridge {
+                        (115, 160, 215)
+                    } else {
+                        (62, 74, 88)
+                    }
+                } else if (0.15..0.32).contains(&fx) && (0.68..0.88).contains(&fy) {
+                    (175, 55, 45)
+                } else {
+                    (
+                        (45.0 + 30.0 * fx) as u8,
+                        (125.0 + 40.0 * (1.0 - fy)) as u8,
+                        48,
+                    )
+                };
+                raw_rows.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&raw_rows).unwrap();
+        let idat = enc.finish().unwrap();
+        png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn make_stored_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        let crc = test_crc32(data);
+        let size = data.len() as u32;
+        let name_bytes = entry_name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn multi_mode_duplicates_supports_exact_image_video_and_archive() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("multi_tier");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+
+        // Exact duplicates
+        let exact_bytes = vec![0x42u8; 4096];
+        fs::write(root.join("a/exact_a.bin"), &exact_bytes).unwrap();
+        fs::write(root.join("b/exact_b.bin"), &exact_bytes).unwrap();
+
+        // Image duplicates (different resolutions, identical visual content)
+        let png_hi = make_test_png(128, 64);
+        let png_lo = make_test_png(96, 48);
+        fs::write(root.join("a/photo.png"), &png_hi).unwrap();
+        fs::write(root.join("b/photo_small.png"), &png_lo).unwrap();
+
+        // Archive + unpacked file duplicate
+        let archived_payload = vec![0x7Au8; 2048];
+        let zip_bytes = make_stored_zip("docs/manual.bin", &archived_payload);
+        fs::write(root.join("a/bundle.zip"), &zip_bytes).unwrap();
+        fs::write(root.join("b/manual.bin"), &archived_payload).unwrap();
+
+        // Dummy video files so video mode exercises scan+dispatch cleanly even without ffmpeg
+        fs::write(root.join("a/clip.mp4"), vec![0u8; 2048]).unwrap();
+        fs::write(root.join("b/clip2.mp4"), vec![0u8; 2048]).unwrap();
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        // 1. Exact mode
+        let (st, _, exact_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({ "mode": "exact", "min_size": 1024 })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(exact_rep["mode"], "exact");
+        assert!(exact_rep["groups_count"].as_u64().unwrap() >= 1);
+
+        // 2. Image mode
+        let (st, _, img_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({
+                "mode": "image",
+                "image_params": { "hash_type": "p_hash", "similarity_pct": 90.0 }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(img_rep["mode"], "image");
+        assert_eq!(img_rep["groups_count"], 1);
+        assert_eq!(img_rep["groups"][0]["kind"], "image");
+
+        // 3. Archive mode
+        let (st, _, arc_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({
+                "mode": "archive",
+                "min_size": 1024,
+                "archive_params": { "archive_mode": "header_crc_xray" }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(arc_rep["mode"], "archive");
+        assert!(arc_rep["groups_count"].as_u64().unwrap() >= 1);
+
+        // 4. Video mode
+        let (st, _, vid_rep) = send_json(
+            &router,
+            Method::POST,
+            "/api/duplicates",
+            Some(json!({
+                "mode": "video",
+                "video_params": { "hwaccel": "none", "min_size": 512 }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(vid_rep["mode"], "video");
+    }
+
+    #[tokio::test]
+    async fn media_capabilities_image_preview_and_path_confinement() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("media_root");
+        let outside = dir.path().join("outside_secret");
+        fs::create_dir_all(root.join("photos")).unwrap();
+        fs::create_dir_all(root.join("@eaDir")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let png_bytes = make_test_png(200, 100);
+        let img_path = root.join("photos/sample.png");
+        fs::write(&img_path, &png_bytes).unwrap();
+
+        let corrupt_jpg = root.join("photos/corrupt.jpg");
+        let corrupt_bytes = b"\xFF\xD8\xFF\xE0not_a_real_jpeg_stream";
+        fs::write(&corrupt_jpg, corrupt_bytes).unwrap();
+
+        let txt_path = root.join("photos/notes.txt");
+        fs::write(&txt_path, b"not an image").unwrap();
+
+        let eadir_img = root.join("@eaDir/thumb.jpg");
+        fs::write(&eadir_img, &png_bytes).unwrap();
+
+        let secret_png = outside.join("secret.png");
+        fs::write(&secret_png, &png_bytes).unwrap();
+
+        #[cfg(unix)]
+        let symlink_escape = {
+            let link = root.join("photos/escape.png");
+            std::os::unix::fs::symlink(&secret_png, &link).unwrap();
+            link
+        };
+
+        // Scan root so it becomes an authorized snapshot root.
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        // Capabilities endpoint
+        let (st, _, caps) =
+            send_json(&router, Method::GET, "/api/media/capabilities", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(caps["ffmpeg_available"].is_boolean());
+        assert!(caps["hwaccels"].is_array());
+        assert!(caps["vaapi"].is_boolean());
+        assert!(caps["qsv"].is_boolean());
+        assert!(caps["onnx_model_available"].is_boolean());
+
+        // Resized PNG preview (200x100 with max_dim=64 -> 64x32)
+        let img_uri = format!(
+            "/api/media/image?path={}&max_dim=64",
+            url_encode_query_value(&img_path.to_string_lossy())
+        );
+        let (st, hdr, body) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&img_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdr.get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(
+            hdr.get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=300"
+        );
+        assert_eq!(hdr.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+        let out_w = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+        let out_h = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+        assert_eq!((out_w, out_h), (64, 32));
+
+        // raw=1 returns original bytes verbatim
+        let raw_uri = format!(
+            "/api/media/image?path={}&raw=1",
+            url_encode_query_value(&img_path.to_string_lossy())
+        );
+        let (st_raw, _, body_raw) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&raw_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_raw, StatusCode::OK);
+        assert_eq!(body_raw, png_bytes);
+
+        // Corrupt JPEG falls back safely to bounded raw bytes with image/jpeg
+        let corrupt_uri = format!(
+            "/api/media/image?path={}",
+            url_encode_query_value(&corrupt_jpg.to_string_lossy())
+        );
+        let (st_corrupt, hdr_corrupt, body_corrupt) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&corrupt_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_corrupt, StatusCode::OK);
+        assert_eq!(hdr_corrupt.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert_eq!(body_corrupt, corrupt_bytes);
+
+        // Reject path traversal & outside files
+        for bad in [
+            "/etc/passwd".to_string(),
+            format!("{}/../../etc/passwd", root.display()),
+            secret_png.to_string_lossy().into_owned(),
+            eadir_img.to_string_lossy().into_owned(),
+            root.join("photos").to_string_lossy().into_owned(),
+        ] {
+            let uri = format!("/api/media/image?path={}", url_encode_query_value(&bad));
+            let (st_bad, _, _) = send(
+                &router,
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "localhost:8742")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_bad, StatusCode::FORBIDDEN, "must reject {bad}");
+        }
+
+        #[cfg(unix)]
+        {
+            let uri = format!(
+                "/api/media/image?path={}",
+                url_encode_query_value(&symlink_escape.to_string_lossy())
+            );
+            let (st_sym, _, _) = send(
+                &router,
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "localhost:8742")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_sym, StatusCode::FORBIDDEN);
+        }
+
+        // Reject .txt non-image file
+        let txt_uri = format!(
+            "/api/media/image?path={}",
+            url_encode_query_value(&txt_path.to_string_lossy())
+        );
+        let (st_txt, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&txt_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_txt, StatusCode::BAD_REQUEST);
+
+        // Auth enforcement when password is enabled
+        let (st_pw, hdr_pw, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/auth/password",
+            Some(json!({ "current_password": "", "new_password": "secret123" })),
+            None,
+        )
+        .await;
+        assert_eq!(st_pw, StatusCode::OK);
+        let cookie = hdr_pw
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (st_unauth, _, _) =
+            send_json(&router, Method::GET, "/api/media/capabilities", None, None).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        let (st_unauth_img, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&img_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth_img, StatusCode::UNAUTHORIZED);
+
+        let (st_auth_img, _, _) = send(
+            &router,
+            Request::builder()
+                .uri(&img_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_auth_img, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn media_video_range_streaming_and_gzip_skip() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("video_root");
+        fs::create_dir_all(&root).unwrap();
+
+        let payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        let video_path = root.join("sample.mp4");
+        fs::write(&video_path, &payload).unwrap();
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        let video_uri = format!(
+            "/api/media/video?path={}",
+            url_encode_query_value(&video_path.to_string_lossy())
+        );
+
+        // Full 200 OK (with Accept-Encoding: gzip -> must NOT compress /api/media/*)
+        let (st_full, hdr_full, body_full) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_full, StatusCode::OK);
+        assert_eq!(hdr_full.get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(hdr_full.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(hdr_full.get(header::CONTENT_LENGTH).unwrap(), "1024");
+        assert!(hdr_full.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body_full, payload);
+
+        // HEAD request skips gzip and preserves Content-Length
+        let (st_head, hdr_head, body_head) = send(
+            &router,
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_head, StatusCode::OK);
+        assert!(hdr_head.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(hdr_head.get(header::CONTENT_LENGTH).unwrap(), "1024");
+        assert!(body_head.is_empty());
+
+        // Range: bytes=0-15 -> 206 Partial Content
+        let (st_part, hdr_part, body_part) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::RANGE, "bytes=0-15")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_part, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            hdr_part.get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-15/1024"
+        );
+        assert_eq!(hdr_part.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(hdr_part.get(header::CONTENT_LENGTH).unwrap(), "16");
+        assert_eq!(
+            hdr_part.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert!(hdr_part.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body_part, &payload[0..16]);
+
+        // Range: bytes=-10 -> last 10 bytes
+        let (st_suf, hdr_suf, body_suf) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::RANGE, "bytes=-10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_suf, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            hdr_suf.get(header::CONTENT_RANGE).unwrap(),
+            "bytes 1014-1023/1024"
+        );
+        assert_eq!(body_suf, &payload[1014..1024]);
+
+        // Unsatisfiable range -> 416
+        let (st_416, hdr_416, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&video_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::RANGE, "bytes=999999-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_416, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(hdr_416.get(header::CONTENT_RANGE).unwrap(), "bytes */1024");
+
+        // Reject path traversal on video endpoint
+        let (st_trav, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/media/video?path=/etc/passwd")
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_trav, StatusCode::FORBIDDEN);
     }
 }

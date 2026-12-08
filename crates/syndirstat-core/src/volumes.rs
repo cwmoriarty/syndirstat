@@ -383,7 +383,7 @@ fn unescape_mount_spaces(raw: &str) -> String {
     raw.replace("\\040", " ")
 }
 
-pub(crate) fn lexical_clean(path: &Path) -> PathBuf {
+pub fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
