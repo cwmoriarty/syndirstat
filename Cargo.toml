@@ -18,7 +18,7 @@ crc32fast = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff", "ico"] }
 kamadak-exif = "0.6"
 libc = "0.2"
-lzma-rs = "0.3"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "encoder", "xz"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }

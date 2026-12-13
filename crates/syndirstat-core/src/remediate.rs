@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2487,7 +2487,39 @@ fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn dir_snapshot_signature(
+    files: &BTreeMap<PathBuf, fs::Metadata>,
+) -> Vec<(PathBuf, u64, i64, u32)> {
+    files
+        .iter()
+        .map(|(rel, meta)| {
+            let (msec, mnsec) = crate::dedupe::meta_mtime(meta);
+            (rel.clone(), meta.len(), msec, mnsec)
+        })
+        .collect()
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 fn copy_verify_remove_dir(src: &Path, dest: &Path) -> Result<(), String> {
+    copy_verify_remove_dir_with_hook(src, dest, || Ok(()))
+}
+
+fn copy_verify_remove_dir_with_hook<F>(
+    src: &Path,
+    dest: &Path,
+    post_copy_hook: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
     let dest_parent = dest
         .parent()
         .ok_or_else(|| format!("invalid dest parent for {}", dest.display()))?;
@@ -2500,24 +2532,93 @@ fn copy_verify_remove_dir(src: &Path, dest: &Path) -> Result<(), String> {
     let copy_res = (|| -> Result<(), String> {
         fs::create_dir_all(&tmp_dest)
             .map_err(|e| format!("failed creating temp dir {}: {e}", tmp_dest.display()))?;
-        let files = collect_dir_user_files(src)?;
-        for (rel, _) in files {
-            let s_file = src.join(&rel);
-            let d_file = tmp_dest.join(&rel);
+        let initial_files = collect_dir_user_files(src)?;
+        let initial_sig = dir_snapshot_signature(&initial_files);
+        let mut buf = vec![0u8; HASH_BUF_SIZE];
+
+        for (rel, init_meta) in &initial_files {
+            let s_file = src.join(rel);
+            let d_file = tmp_dest.join(rel);
             if let Some(p) = d_file.parent() {
                 fs::create_dir_all(p)
                     .map_err(|e| format!("failed creating dir {}: {e}", p.display()))?;
             }
-            let src_hash = blake3_file(&s_file)
-                .map_err(|e| format!("failed reading {}: {e}", s_file.display()))?;
-            fs::copy(&s_file, &d_file)
-                .map_err(|e| format!("failed copying {}: {e}", s_file.display()))?;
+            let (mut reader, src_meta) = crate::platform::open_regular_nofollow(&s_file, false)
+                .map_err(|e| format!("failed opening {}: {e}", s_file.display()))?;
+            let (init_sec, init_nsec) = crate::dedupe::meta_mtime(init_meta);
+            let (cur_sec, cur_nsec) = crate::dedupe::meta_mtime(&src_meta);
+            if src_meta.len() != init_meta.len() || cur_sec != init_sec || cur_nsec != init_nsec {
+                return Err(format!(
+                    "source file {} changed during cross-device copy; move aborted",
+                    s_file.display()
+                ));
+            }
+
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&d_file)
+                .map_err(|e| format!("failed creating {}: {e}", d_file.display()))?;
+            let mut hasher = blake3::Hasher::new();
+            let mut copied = 0u64;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("failed reading {}: {e}", s_file.display()))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("failed writing {}: {e}", d_file.display()))?;
+                hasher.update(&buf[..n]);
+                copied = copied.saturating_add(n as u64);
+            }
+            if copied != src_meta.len() {
+                return Err(format!(
+                    "copied length mismatch for {} ({} != {})",
+                    s_file.display(),
+                    copied,
+                    src_meta.len()
+                ));
+            }
+            writer
+                .sync_all()
+                .map_err(|e| format!("failed syncing {}: {e}", d_file.display()))?;
+            let dst_meta = writer
+                .metadata()
+                .map_err(|e| format!("failed stating {}: {e}", d_file.display()))?;
+            if dst_meta.len() != src_meta.len() {
+                return Err(format!(
+                    "destination length mismatch for {} ({} != {})",
+                    d_file.display(),
+                    dst_meta.len(),
+                    src_meta.len()
+                ));
+            }
+            drop(writer);
+            if let Some(p) = d_file.parent() {
+                sync_dir_best_effort(p);
+            }
+
+            let src_hash = hasher.finalize();
             let dst_hash = blake3_file(&d_file)
                 .map_err(|e| format!("failed verifying {}: {e}", d_file.display()))?;
             if src_hash != dst_hash {
                 return Err(format!("checksum mismatch copying {}", s_file.display()));
             }
         }
+
+        post_copy_hook()?;
+
+        let final_files = collect_dir_user_files(src)?;
+        if dir_snapshot_signature(&final_files) != initial_sig {
+            return Err(format!(
+                "source directory {} changed during cross-device copy; move aborted",
+                src.display()
+            ));
+        }
+
         fs::rename(&tmp_dest, dest).map_err(|e| {
             format!(
                 "failed renaming {} -> {}: {e}",
@@ -2525,6 +2626,7 @@ fn copy_verify_remove_dir(src: &Path, dest: &Path) -> Result<(), String> {
                 dest.display()
             )
         })?;
+        sync_dir_best_effort(dest_parent);
         Ok(())
     })();
 
@@ -3844,5 +3946,51 @@ mod tests {
         assert_eq!(g.size, 2000);
         assert_eq!(g.reclaimable_bytes, 5000 + 1500);
         assert_eq!(report.reclaimable_bytes, 6500);
+    }
+
+    #[test]
+    fn copy_verify_remove_dir_aborts_if_new_file_appears_mid_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src_folder");
+        let dest = dir.path().join("recycle_dest/src_folder");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(src.join("a.bin"), b"initial-content").unwrap();
+
+        let injected_file = src.join("late_arrival.bin");
+        let err = copy_verify_remove_dir_with_hook(&src, &dest, || {
+            fs::write(&injected_file, b"new-data").map_err(|e| e.to_string())
+        })
+        .unwrap_err();
+
+        assert!(
+            err.contains("changed") || err.contains("modified") || err.contains("aborted"),
+            "unexpected error message: {err}"
+        );
+        assert!(src.exists(), "source folder must NOT be deleted on abort");
+        assert!(src.join("a.bin").exists(), "initial file must remain");
+        assert!(injected_file.exists(), "mid-copy file must remain");
+        assert!(
+            !dest.exists(),
+            "incomplete recycle destination must not exist"
+        );
+
+        // When no files change mid-copy, copy_verify_remove_dir succeeds and moves the tree.
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/nested.bin"), b"nested-data").unwrap();
+        copy_verify_remove_dir(&src, &dest).unwrap();
+        assert!(
+            !src.exists(),
+            "source folder must be removed after clean move"
+        );
+        assert_eq!(fs::read(dest.join("a.bin")).unwrap(), b"initial-content");
+        assert_eq!(
+            fs::read(dest.join("late_arrival.bin")).unwrap(),
+            b"new-data"
+        );
+        assert_eq!(
+            fs::read(dest.join("sub/nested.bin")).unwrap(),
+            b"nested-data"
+        );
     }
 }

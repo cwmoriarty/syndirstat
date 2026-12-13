@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::db::Database;
@@ -24,8 +23,6 @@ use crate::volumes::lexical_clean;
 const DB_BATCH_SIZE: usize = 500;
 const ARCHIVE_DB_BATCH_SIZE: usize = 100;
 const MAX_7Z_HEADER_COUNT: usize = 1_000_000;
-const XZ_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const XZ_CHANNEL_SLOTS: usize = 4;
 
 #[derive(Clone)]
 struct RamBudget {
@@ -51,6 +48,10 @@ impl RamBudget {
             used: Arc::clone(&self.used),
             bytes: 0,
         }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used.load(Ordering::Acquire))
     }
 
     fn try_reserve(&self, bytes: u64) -> Option<RamReservation> {
@@ -2003,26 +2004,41 @@ fn decode_7z_encoded_header<R: Read + Seek>(
             if coder.props.len() < 5 {
                 return Err("7z LZMA encoded header missing 5-byte properties".to_string());
             }
-            let mut combined = Vec::with_capacity(5 + packed.len());
-            combined.extend_from_slice(&coder.props[..5]);
-            combined.extend_from_slice(&packed);
-            let mut input = Cursor::new(combined.as_slice());
-            let mut out = LimitedVecWriter::new(unpack_len);
-            let opts = lzma_rs::decompress::Options {
-                unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(unpack_size)),
-                memlimit: Some(unpack_len),
-                allow_incomplete: false,
+            let props = coder.props[0];
+            let dict_size = u32::from_le_bytes(coder.props[1..5].try_into().unwrap());
+            let Some(_dict_res) = budget.try_reserve(u64::from(dict_size)) else {
+                return Err("7z LZMA header dictionary exceeds max_archive_ram_mb".to_string());
             };
-            lzma_rs::lzma_decompress_with_options(&mut input, &mut out, &opts)
-                .map_err(|e| format!("7z LZMA header decode failed: {e}"))?;
-            out.buf
+            let lzma_reader = lzma_rust2::LzmaReader::new_with_props(
+                Cursor::new(packed.as_slice()),
+                unpack_size,
+                props,
+                dict_size,
+                None,
+            )
+            .map_err(|e| format!("7z LZMA header decoder init failed: {e}"))?;
+            read_bounded_7z_header(lzma_reader, unpack_size, unpack_len, "LZMA")?
         }
         [0x21] => {
-            let mut input = Cursor::new(packed.as_slice());
-            let mut out = LimitedVecWriter::new(unpack_len);
-            lzma_rs::lzma2_decompress(&mut input, &mut out)
-                .map_err(|e| format!("7z LZMA2 header decode failed: {e}"))?;
-            out.buf
+            if coder.props.len() != 1 {
+                return Err("7z LZMA2 encoded header missing 1-byte properties".to_string());
+            }
+            let prop = coder.props[0];
+            if prop > 40 {
+                return Err("7z LZMA2 encoded header invalid dictionary size property".to_string());
+            }
+            let dict_size: u32 = if prop == 40 {
+                u32::MAX
+            } else {
+                let base = 2 | u32::from(prop & 1);
+                base << (prop / 2 + 11)
+            };
+            let Some(_dict_res) = budget.try_reserve(u64::from(dict_size)) else {
+                return Err("7z LZMA2 header dictionary exceeds max_archive_ram_mb".to_string());
+            };
+            let lzma2_reader =
+                lzma_rust2::Lzma2Reader::new(Cursor::new(packed.as_slice()), dict_size, None);
+            read_bounded_7z_header(lzma2_reader, unpack_size, unpack_len, "LZMA2")?
         }
         [0x06, 0xF1, 0x07, 0x01] => {
             return Err("encrypted 7z headers are not supported".to_string());
@@ -2040,32 +2056,25 @@ fn decode_7z_encoded_header<R: Read + Seek>(
     Ok((decompressed, unpack_res))
 }
 
-struct LimitedVecWriter {
-    buf: Vec<u8>,
-    limit: usize,
-}
-
-impl LimitedVecWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            limit,
-        }
+fn read_bounded_7z_header<R: Read>(
+    reader: R,
+    unpack_size: u64,
+    unpack_len: usize,
+    codec: &str,
+) -> Result<Vec<u8>, String> {
+    let mut decompressed = Vec::with_capacity(unpack_len.min(64 * 1024));
+    reader
+        .take(unpack_size.saturating_add(1))
+        .read_to_end(&mut decompressed)
+        .map_err(|e| format!("7z {codec} header decode failed: {e}"))?;
+    if decompressed.len() != unpack_len {
+        return Err(format!(
+            "7z {codec} header unpacked size mismatch ({} != {})",
+            decompressed.len(),
+            unpack_len
+        ));
     }
-}
-
-impl Write for LimitedVecWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
-            return Err(io::Error::other("exceeded max_archive_ram_mb"));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    Ok(decompressed)
 }
 
 fn parse_7z_kheader(bytes: &[u8], out: &mut Vec<ParsedArchiveEntry>) -> Result<(), String> {
@@ -2805,7 +2814,7 @@ fn read_vint_from_reader<R: Read>(reader: &mut R) -> Result<(u64, usize), String
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn index_tar_file<R: Read + Send>(
+fn index_tar_file<R: Read>(
     reader: R,
     fmt: ArchiveFormat,
     prefix: &str,
@@ -2889,8 +2898,8 @@ fn index_tar_file<R: Read + Send>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_tar_xz<R: BufRead + Send>(
-    mut reader: R,
+fn stream_tar_xz<R: BufRead>(
+    reader: R,
     prefix: &str,
     depth: u8,
     max_nested_depth: u8,
@@ -2900,119 +2909,19 @@ fn stream_tar_xz<R: BufRead + Send>(
     out: &mut Vec<ParsedArchiveEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(XZ_CHANNEL_SLOTS);
-    let mut tar_result = Ok(());
-    let mut xz_result = Ok(());
-
-    std::thread::scope(|scope| {
-        let producer = scope.spawn(move || {
-            let mut writer = ChannelChunkWriter {
-                tx: tx.clone(),
-                pending: Vec::with_capacity(XZ_STREAM_CHUNK_BYTES),
-            };
-            let res = lzma_rs::xz_decompress(&mut reader, &mut writer);
-            if res.is_ok() {
-                let _ = writer.flush();
-            } else if let Err(e) = res {
-                let _ = tx.send(Err(format!("xz decode failed: {e}")));
-            }
-        });
-
-        let chan_reader = ChannelChunkReader {
-            rx,
-            current: Vec::new(),
-            pos: 0,
-            eof: false,
-        };
-        tar_result = stream_tar_entries(
-            chan_reader,
-            prefix,
-            depth,
-            max_nested_depth,
-            budget,
-            cancel,
-            buf,
-            out,
-            warnings,
-        );
-
-        if producer.join().is_err() {
-            xz_result = Err("xz decoder thread panicked".to_string());
-        }
-    });
-
-    xz_result?;
-    tar_result
-}
-
-struct ChannelChunkWriter {
-    tx: mpsc::SyncSender<Result<Vec<u8>, String>>,
-    pending: Vec<u8>,
-}
-
-impl Write for ChannelChunkWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(data);
-        while self.pending.len() >= XZ_STREAM_CHUNK_BYTES {
-            let chunk: Vec<u8> = self.pending.drain(..XZ_STREAM_CHUNK_BYTES).collect();
-            self.tx
-                .send(Ok(chunk))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "consumer dropped"))?;
-        }
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            let chunk = std::mem::take(&mut self.pending);
-            self.tx
-                .send(Ok(chunk))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "consumer dropped"))?;
-        }
-        Ok(())
-    }
-}
-
-struct ChannelChunkReader {
-    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
-    current: Vec<u8>,
-    pos: usize,
-    eof: bool,
-}
-
-impl Read for ChannelChunkReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        while self.pos >= self.current.len() {
-            if self.eof {
-                return Ok(0);
-            }
-            match self.rx.recv() {
-                Ok(Ok(chunk)) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    self.current = chunk;
-                    self.pos = 0;
-                }
-                Ok(Err(msg)) => {
-                    self.eof = true;
-                    return Err(io::Error::other(msg));
-                }
-                Err(_) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-            }
-        }
-        let avail = self.current.len() - self.pos;
-        let to_copy = avail.min(out.len());
-        out[..to_copy].copy_from_slice(&self.current[self.pos..self.pos + to_copy]);
-        self.pos += to_copy;
-        Ok(to_copy)
-    }
+    let mem_limit_kb = u32::try_from(budget.remaining() / 1024).unwrap_or(u32::MAX);
+    let xz_reader = lzma_rust2::XzReader::new_mem_limit(reader, true, mem_limit_kb);
+    stream_tar_entries(
+        xz_reader,
+        prefix,
+        depth,
+        max_nested_depth,
+        budget,
+        cancel,
+        buf,
+        out,
+        warnings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3283,6 +3192,7 @@ impl<'a> ByteCursor<'a> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
     use std::sync::Arc;
 
     use flate2::Compression;
@@ -3604,9 +3514,18 @@ mod tests {
         let next_header: Vec<u8> = if !lzma_encode_header {
             raw_header
         } else {
-            let mut input = Cursor::new(raw_header.as_slice());
             let mut lzma_with_hdr = Vec::new();
-            lzma_rs::lzma_compress(&mut input, &mut lzma_with_hdr).unwrap();
+            {
+                let opts = lzma_rust2::LzmaOptions::with_preset(1);
+                let mut writer = lzma_rust2::LzmaWriter::new_use_header(
+                    &mut lzma_with_hdr,
+                    &opts,
+                    Some(raw_header.len() as u64),
+                )
+                .unwrap();
+                writer.write_all(&raw_header).unwrap();
+                writer.finish().unwrap();
+            }
             // Standard LZMA header is 5-byte props + 8-byte size; 7z stores props in coder attrs and raw stream after byte 13.
             let lzma_props = &lzma_with_hdr[..5];
             let lzma_stream = &lzma_with_hdr[13..];
@@ -3885,7 +3804,13 @@ mod tests {
         // Also test .tar.xz and .tar.zst streaming
         let raw_tar_xz = build_tar_bytes(&[("xz_entry.bin", &xz_payload)]);
         let mut xz_out = Vec::new();
-        lzma_rs::xz_compress(&mut Cursor::new(raw_tar_xz.as_slice()), &mut xz_out).unwrap();
+        {
+            let mut writer =
+                lzma_rust2::XzWriter::new(&mut xz_out, lzma_rust2::XzOptions::with_preset(1))
+                    .unwrap();
+            writer.write_all(&raw_tar_xz).unwrap();
+            writer.finish().unwrap();
+        }
         fs::write(root.join("extra.tar.xz"), &xz_out).unwrap();
 
         let raw_tar_zst = build_tar_bytes(&[("zst_entry.bin", &zst_payload)]);
@@ -4154,6 +4079,99 @@ mod tests {
         assert!(
             warnings.iter().any(|w| w.contains("offset overflow")),
             "expected overflow warning, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lzma2_and_xz_oversized_dict_rejected_within_ram_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Craft a 7z archive with LZMA2 kEncodedHeader claiming props = [38] (exceeds 4 MiB).
+        let pack_payload = vec![0x00u8; 16];
+        let mut enc = Vec::new();
+        enc.push(0x17); // kEncodedHeader
+        enc.push(0x06); // kPackInfo
+        encode_7z_number(&mut enc, 0); // pack_pos = 0
+        encode_7z_number(&mut enc, 1); // 1 pack stream
+        enc.push(0x09); // kSize
+        encode_7z_number(&mut enc, pack_payload.len() as u64);
+        enc.push(0x00); // kEnd PackInfo
+        enc.push(0x07); // kUnpackInfo
+        enc.push(0x0B); // kFolder
+        encode_7z_number(&mut enc, 1); // 1 folder
+        enc.push(0x00); // internal
+        encode_7z_number(&mut enc, 1); // 1 coder
+        enc.push(0x20 | 0x01); // has_attrs + 1-byte codec id
+        enc.push(0x21); // LZMA2
+        encode_7z_number(&mut enc, 1); // 1-byte props
+        enc.push(38); // oversized dict_size prop
+        enc.push(0x0C); // kCodersUnpackSize
+        encode_7z_number(&mut enc, 64); // small unpack size so only dict check rejects
+        enc.push(0x00); // kEnd UnpackInfo
+        enc.push(0x00); // kEnd StreamsInfo
+
+        let next_crc = crc32fast::hash(&enc);
+        let mut start_info = [0u8; 20];
+        start_info[0..8].copy_from_slice(&(pack_payload.len() as u64).to_le_bytes());
+        start_info[8..16].copy_from_slice(&(enc.len() as u64).to_le_bytes());
+        start_info[16..20].copy_from_slice(&next_crc.to_le_bytes());
+        let start_crc = crc32fast::hash(&start_info);
+
+        let mut crafted_7z = Vec::new();
+        crafted_7z.extend_from_slice(&SEVENZ_SIG);
+        crafted_7z.extend_from_slice(&[0x00, 0x04]);
+        crafted_7z.extend_from_slice(&start_crc.to_le_bytes());
+        crafted_7z.extend_from_slice(&start_info);
+        crafted_7z.extend_from_slice(&pack_payload);
+        crafted_7z.extend_from_slice(&enc);
+        fs::write(root.join("oversized_lzma2.7z"), &crafted_7z).unwrap();
+
+        // 2. Craft an .xz stream with preset 6 (8 MiB dictionary > max_archive_ram_mb = 4).
+        let raw_tar = build_tar_bytes(&[("inside.bin", &deterministic_bytes(4096, 7))]);
+        let mut xz_out = Vec::new();
+        {
+            let mut writer =
+                lzma_rust2::XzWriter::new(&mut xz_out, lzma_rust2::XzOptions::with_preset(6))
+                    .unwrap();
+            writer.write_all(&raw_tar).unwrap();
+            writer.finish().unwrap();
+        }
+        fs::write(root.join("oversized_dict.tar.xz"), &xz_out).unwrap();
+
+        let snap = scan_dir(root);
+        let params = ArchiveDedupeParams {
+            archive_mode: ArchiveMode::DeepStream,
+            max_archive_ram_mb: 4,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let report = find_archive_duplicates(
+            &cancel,
+            &snap,
+            &params,
+            None,
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(report.groups_count, 0);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("oversized_lzma2.7z")),
+            "expected warning for oversized 7z LZMA2 dict, got: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("oversized_dict.tar.xz")),
+            "expected warning for oversized xz dict, got: {:?}",
+            report.warnings
         );
     }
 }
