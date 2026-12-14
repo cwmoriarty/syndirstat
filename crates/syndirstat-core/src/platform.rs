@@ -497,6 +497,33 @@ fn real_pool_for_dev(dev: u64, _path: &Path) -> PoolInfo {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+#[cfg(any(target_os = "linux", test))]
+const FIEMAP_EXTENT_DELALLOC: u32 = 0x0000_0004;
+#[cfg(any(target_os = "linux", test))]
+const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
+#[cfg(any(target_os = "linux", test))]
+const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
+
+/// Classifies one Linux `fiemap_extent` into `(counts_for_lba_and_digest, add_shared, add_non_shared)`.
+///
+/// Delayed-allocation (`DELALLOC` / `UNKNOWN`) and Btrfs inline (`DATA_INLINE`) extents without
+/// `FIEMAP_EXTENT_SHARED` still occupy non-shared space even though they have no physical block LBA
+/// yet, so they must count toward `physical_non_shared` rather than reporting `0` reclaimable bytes.
+#[cfg(any(target_os = "linux", test))]
+fn classify_fiemap_extent(fe_flags: u32, fe_physical: u64, fe_length: u64) -> (bool, u64, u64) {
+    let is_inline_or_unknown = (fe_flags
+        & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_DATA_INLINE))
+        != 0;
+    let has_physical_block = !is_inline_or_unknown && fe_physical > 0;
+    if (fe_flags & FIEMAP_EXTENT_SHARED) != 0 {
+        (has_physical_block, fe_length, 0)
+    } else {
+        (has_physical_block, 0, fe_length)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSummary> {
     use std::fs::File;
@@ -505,10 +532,8 @@ fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSumm
 
     const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
     const FIEMAP_BATCH: usize = 64;
+    const FIEMAP_FLAG_SYNC: u32 = 0x0000_0001;
     const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
-    const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
-    const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
-    const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -548,12 +573,13 @@ fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSumm
     let mut shared_bytes: u64 = 0;
     let mut hasher = Xxh3::new();
     let mut has_physical_extent = false;
+    let mut synced_retry = false;
 
     loop {
         let mut req = Fiemap {
             fm_start,
             fm_length: u64::MAX - fm_start,
-            fm_flags: 0,
+            fm_flags: if synced_retry { FIEMAP_FLAG_SYNC } else { 0 },
             fm_mapped_extents: 0,
             fm_extent_count: FIEMAP_BATCH as u32,
             fm_reserved: 0,
@@ -580,6 +606,12 @@ fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSumm
 
         let count = req.fm_mapped_extents as usize;
         if count == 0 {
+            // Freshly written Linux files may report 0 mapped extents before writeback unless
+            // FIEMAP_FLAG_SYNC is passed. Retry once to distinguish unflushed data from sparse holes.
+            if fm_start == 0 && !synced_retry {
+                synced_retry = true;
+                continue;
+            }
             break;
         }
         let valid_count = count.min(FIEMAP_BATCH);
@@ -587,9 +619,9 @@ fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSumm
         let mut next_start = fm_start;
 
         for ext in &req.fm_extents[..valid_count] {
-            let is_inline_or_unknown =
-                (ext.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DATA_INLINE)) != 0;
-            if !is_inline_or_unknown && ext.fe_physical > 0 {
+            let (has_physical_block, add_shared, add_non_shared) =
+                classify_fiemap_extent(ext.fe_flags, ext.fe_physical, ext.fe_length);
+            if has_physical_block {
                 if first_lba == 0 {
                     first_lba = ext.fe_physical;
                 }
@@ -599,11 +631,8 @@ fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSumm
                 hasher.update(&ext.fe_length.to_le_bytes());
             }
 
-            if (ext.fe_flags & FIEMAP_EXTENT_SHARED) != 0 {
-                shared_bytes = shared_bytes.saturating_add(ext.fe_length);
-            } else if !is_inline_or_unknown {
-                physical_non_shared = physical_non_shared.saturating_add(ext.fe_length);
-            }
+            shared_bytes = shared_bytes.saturating_add(add_shared);
+            physical_non_shared = physical_non_shared.saturating_add(add_non_shared);
 
             if (ext.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
                 hit_last = true;
@@ -1006,5 +1035,22 @@ mod tests {
 
         let err = open_regular_nofollow(&fifo, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn classify_fiemap_extent_counts_delalloc_and_inline_as_non_shared() {
+        assert_eq!(
+            classify_fiemap_extent(FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC, 0, 131_072),
+            (false, 0, 131_072)
+        );
+        assert_eq!(
+            classify_fiemap_extent(FIEMAP_EXTENT_DATA_INLINE, 0, 2048),
+            (false, 0, 2048)
+        );
+        assert_eq!(
+            classify_fiemap_extent(FIEMAP_EXTENT_SHARED, 4096, 65_536),
+            (true, 65_536, 0)
+        );
+        assert_eq!(classify_fiemap_extent(0, 8192, 65_536), (true, 0, 65_536));
     }
 }

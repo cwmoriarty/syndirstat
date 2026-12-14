@@ -2,6 +2,7 @@ name: CI & Container Publish
 
 on:
   push:
+    branches: [ '**' ]
   pull_request:
 
 permissions:
