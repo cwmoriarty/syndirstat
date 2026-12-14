@@ -197,6 +197,11 @@ export function getMediaVideoUrl(path: string): string {
   return `/api/media/video?${params.toString()}`;
 }
 
+export function getMediaVideoStoryboardUrl(path: string, frames = 5): string {
+  const params = new URLSearchParams({ path, frames: String(frames) });
+  return `/api/media/video/storyboard?${params.toString()}`;
+}
+
 export function subscribeDedupeEvents(onProgress: (p: DedupeProgress) => void): () => void {
   const es = new EventSource('/api/duplicates/events', { withCredentials: true });
   es.onmessage = (event) => {

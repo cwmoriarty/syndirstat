@@ -128,6 +128,12 @@ export interface ScanSchedule {
   last_status?: string;
   last_error?: string;
   created_at: string;
+  auto_dedupe_mode?: DedupeMode | null;
+  dedupe_alert_gb?: number;
+  last_dedupe_groups?: number | null;
+  last_dedupe_reclaimable_bytes?: number | null;
+  last_dedupe_at?: string | null;
+  last_dedupe_note?: string;
 }
 
 export interface ShareSize {
@@ -281,6 +287,7 @@ export interface MediaCapabilities {
   vaapi: boolean;
   qsv: boolean;
   onnx_model_available: boolean;
+  onnx_backend?: string;
 }
 
 export interface DuplicateItem {

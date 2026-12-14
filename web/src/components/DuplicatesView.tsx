@@ -42,6 +42,7 @@ import {
   fetchRemediationJournal,
   findDuplicates,
   formatBytes,
+  getMediaVideoStoryboardUrl,
   rankDuplicates,
   subscribeDedupeEvents,
 } from '../api/client';
@@ -147,6 +148,48 @@ function pickKeeper(group: DuplicateGroup, selected: Set<string>): DuplicateItem
 function isItemProtected(item: DuplicateItem): boolean {
   return Boolean(item.locked_keeper || item.virtual_archive_entry);
 }
+
+const VideoStoryboardStrip: React.FC<{ path: string; onClick?: () => void }> = ({
+  path,
+  onClick,
+}) => {
+  const [hidden, setHidden] = useState(false);
+
+  useEffect(() => {
+    setHidden(false);
+  }, [path]);
+
+  if (hidden) return null;
+
+  const img = (
+    <img
+      className="dup-storyboard-img"
+      loading="lazy"
+      decoding="async"
+      src={getMediaVideoStoryboardUrl(path, 5)}
+      alt={`5-frame video storyboard preview for ${path}`}
+      onError={() => setHidden(true)}
+    />
+  );
+
+  return (
+    <div className="dup-storyboard-row">
+      {onClick ? (
+        <button
+          type="button"
+          className="dup-storyboard-btn"
+          onClick={onClick}
+          aria-label={`Open Dual Video Reviewer for ${path}`}
+          title="Open Dual Video Reviewer"
+        >
+          {img}
+        </button>
+      ) : (
+        img
+      )}
+    </div>
+  );
+};
 
 function groupKindBadge(kind: DedupeGroupKind): { label: string; icon: React.ReactNode } {
   switch (kind) {
@@ -279,9 +322,11 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     [preferredRootsInput, protectedRootsInput, timePref],
   );
 
-  // Fetch media capabilities once when view is active
+  // Fetch media capabilities in both image and video modes (and on initial mount)
+  const hasMediaCaps = mediaCaps !== null;
   useEffect(() => {
     if (!snapshotId) return;
+    if (hasMediaCaps) return;
     let mounted = true;
     fetchMediaCapabilities()
       .then((caps) => {
@@ -293,7 +338,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     return () => {
       mounted = false;
     };
-  }, [snapshotId]);
+  }, [snapshotId, mode, hasMediaCaps]);
 
   // Clear stale results when switching to a different snapshot
   useEffect(() => {
@@ -739,6 +784,19 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 ))}
               </select>
             </label>
+
+            {imgHashType === 'cnn' && (
+              <span
+                className={`dsm-badge ${mediaCaps?.onnx_model_available ? 'dsm-badge-positive' : ''}`}
+                title={
+                  mediaCaps?.onnx_model_available
+                    ? 'Using bundled MobileNetV3 ONNX image embeddings'
+                    : 'ONNX model unavailable; using built-in Spatial Color+HOG fallback'
+                }
+              >
+                {mediaCaps?.onnx_model_available ? 'MobileNetV3 ONNX' : 'Spatial Color+HOG'}
+              </span>
+            )}
 
             <label className="keep-rule-field">
               <span className="tb-label">Bits</span>
@@ -1255,6 +1313,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                   const isVideoGroup =
                     group.kind === 'video' || group.mode === 'video' || report.mode === 'video';
                   const canCompare = group.items.length >= 2 && (isImageGroup || isVideoGroup);
+                  const storyboardItem = isVideoGroup
+                    ? (group.items.find((i) => i.is_keeper) ?? keeper ?? group.items[0])
+                    : undefined;
 
                   return (
                     <div key={group.id} className="dup-group-card">
@@ -1318,6 +1379,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                           </span>
                         </div>
                       </div>
+
+                      {isVideoGroup && mediaCaps?.ffmpeg_available !== false && storyboardItem && (
+                        <VideoStoryboardStrip
+                          path={storyboardItem.path}
+                          onClick={canCompare ? () => setVideoGroup(group) : undefined}
+                        />
+                      )}
 
                       <div className="dup-file-list">
                         {group.items.map((item) => {

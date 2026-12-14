@@ -34,7 +34,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   min_rect_size: 4,
   skip_snapshots: true,
   one_filesystem: true,
-  scan_dsm_internals: false,
+  scan_dsm_internals: true,
   stale_access_days: 365,
   exclude_patterns: [],
   alerts: {

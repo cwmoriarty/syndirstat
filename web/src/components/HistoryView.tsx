@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { ArrowRight, CalendarClock, History, Play, Plus, Trash2 } from 'lucide-react';
-import { SnapshotSummary, ComparisonResult, ScanSchedule } from '../types';
+import { SnapshotSummary, ComparisonResult, ScanSchedule, DedupeMode } from '../types';
 import {
   fetchHistory,
   compareSnapshots,
@@ -21,6 +21,13 @@ interface HistoryViewProps {
 type DiffSection = 'growing' | 'shrinking' | 'created' | 'deleted' | 'modified';
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+const DEDUPE_MODE_LABELS: Record<DedupeMode, string> = {
+  exact: 'Exact',
+  image: 'Images',
+  video: 'Videos',
+  archive: 'Archives',
+};
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
   onLoadSnapshot,
@@ -44,6 +51,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [schedFreq, setSchedFreq] = useState<'hourly' | 'daily' | 'weekly'>('daily');
   const [schedTime, setSchedTime] = useState('03:00');
   const [schedWeekday, setSchedWeekday] = useState(0);
+  const [schedDedupeMode, setSchedDedupeMode] = useState<'' | DedupeMode>('');
+  const [schedAlertGbInput, setSchedAlertGbInput] = useState('0');
   const [schedBusy, setSchedBusy] = useState(false);
 
   useEffect(() => {
@@ -109,6 +118,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     setError(null);
     try {
       const [hh, mm] = schedTime.split(':').map((n) => parseInt(n, 10) || 0);
+      const parsedAlertGb = Number(schedAlertGbInput.trim());
+      const dedupeAlertGb =
+        schedDedupeMode !== '' && Number.isFinite(parsedAlertGb) && parsedAlertGb > 0
+          ? parsedAlertGb
+          : 0;
       await saveSchedule({
         path: schedPath.trim(),
         frequency: schedFreq,
@@ -116,6 +130,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         minute: mm,
         weekday: schedWeekday,
         enabled: true,
+        auto_dedupe_mode: schedDedupeMode || null,
+        dedupe_alert_gb: dedupeAlertGb,
       });
       await loadData();
     } catch (err: unknown) {
@@ -472,6 +488,46 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             onChange={(e) => setSchedTime(e.target.value)}
             aria-label="Run time"
           />
+          <label className="keep-rule-field">
+            <span className="tb-label">Post-scan dedupe</span>
+            <select
+              className="dsm-select"
+              value={schedDedupeMode}
+              onChange={(e) => setSchedDedupeMode(e.target.value as '' | DedupeMode)}
+              aria-label="Post-scan dedupe mode"
+            >
+              <option value="">Off</option>
+              <option value="exact">Exact</option>
+              <option value="image">Images</option>
+              <option value="video">Videos</option>
+              <option value="archive">Archives</option>
+            </select>
+          </label>
+          {schedDedupeMode !== '' && (
+            <label className="keep-rule-field">
+              <span className="tb-label">Alert above (GB)</span>
+              <input
+                type="number"
+                className="dsm-input tabular"
+                style={{ width: '88px' }}
+                min={0}
+                step="any"
+                placeholder="0"
+                value={schedAlertGbInput}
+                onChange={(e) => setSchedAlertGbInput(e.target.value)}
+                onBlur={() => {
+                  const trimmed = schedAlertGbInput.trim();
+                  if (trimmed === '') {
+                    setSchedAlertGbInput('0');
+                    return;
+                  }
+                  const n = Number(trimmed);
+                  setSchedAlertGbInput(Number.isFinite(n) && n >= 0 ? String(n) : '0');
+                }}
+                aria-label="Dedupe alert threshold in GB"
+              />
+            </label>
+          )}
           <button type="submit" className="dsm-btn dsm-btn-primary" disabled={schedBusy || !schedPath.trim()}>
             <Plus size={14} strokeWidth={1.75} />
             <span>Add schedule</span>
@@ -493,7 +549,40 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <tbody>
                 {schedules.map((s) => (
                   <tr key={s.id}>
-                    <td className="mono">{s.path}</td>
+                    <td className="schedule-path-cell">
+                      <div className="mono">{s.path}</div>
+                      {(s.auto_dedupe_mode ||
+                        s.last_dedupe_reclaimable_bytes != null ||
+                        Boolean(s.last_dedupe_note)) && (
+                        <div className="schedule-dedupe-meta">
+                          {s.auto_dedupe_mode && (
+                            <span className="dsm-badge">
+                              Dedupe: {DEDUPE_MODE_LABELS[s.auto_dedupe_mode] ?? s.auto_dedupe_mode}
+                              {s.dedupe_alert_gb && s.dedupe_alert_gb > 0
+                                ? ` · Alert ≥ ${s.dedupe_alert_gb} GB`
+                                : ''}
+                            </span>
+                          )}
+                          {s.last_dedupe_reclaimable_bytes != null && (
+                            <span
+                              className="dsm-badge dsm-badge-accent tabular"
+                              title={
+                                s.last_dedupe_at
+                                  ? `Last dedupe: ${new Date(s.last_dedupe_at).toLocaleString()}`
+                                  : undefined
+                              }
+                            >
+                              {`${formatBytes(s.last_dedupe_reclaimable_bytes)} reclaimable · ${s.last_dedupe_groups ?? 0} groups`}
+                            </span>
+                          )}
+                          {s.last_dedupe_note && (
+                            <span className="dsm-badge dsm-badge-warn" title={s.last_dedupe_note}>
+                              {s.last_dedupe_note}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </td>
                     <td className="tabular">
                       {s.frequency === 'hourly'
                         ? `Hourly at :${String(s.minute).padStart(2, '0')}`
