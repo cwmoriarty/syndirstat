@@ -2,9 +2,7 @@ name: CI & Container Publish
 
 on:
   push:
-    branches: [ main ]
   pull_request:
-    branches: [ main ]
 
 permissions:
   contents: read
@@ -32,22 +30,33 @@ jobs:
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Setup Zig
         uses: goto-bus-stop/setup-zig@v2
         with:
           version: 0.13.0
 
       - name: Install cargo-zigbuild and cargo-deny
-        run: cargo install cargo-zigbuild cargo-deny --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild,cargo-deny
 
-      - name: Cache static LGPLv2.1 FFmpeg binaries
+      - name: Cache static LGPLv2.1 FFmpeg binaries and ONNX model
         uses: actions/cache@v4
         with:
           path: |
             build/bin/ffmpeg-amd64
             build/bin/ffmpeg-arm64
             build/ffmpeg-cache/ffmpeg-7.1.1.tar.xz
-          key: ffmpeg-7.1.1-musl-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+            build/models/mobilenetv3.onnx
+          key: assets-ffmpeg-7.1.1-onnx-${{ hashFiles('scripts/build-ffmpeg.sh', 'scripts/fetch-onnx-model.sh') }}
+
+      - name: Ensure MobileNetV3 ONNX model
+        run: |
+          chmod +x scripts/*.sh packaging/scripts/*
+          ./scripts/fetch-onnx-model.sh
 
       - name: Build Web UI
         run: |
@@ -64,7 +73,6 @@ jobs:
 
       - name: Build Static musl Binaries & DSM 7 SPKs
         run: |
-          chmod +x scripts/*.sh packaging/scripts/*
           ./scripts/build.sh
           ./scripts/package.sh
           test -x build/bin/syndirstat-amd64
@@ -73,6 +81,7 @@ jobs:
           test -x build/bin/syndirstat-tui-arm64
           test -x build/bin/ffmpeg-amd64
           test -x build/bin/ffmpeg-arm64
+          test -f build/models/mobilenetv3.onnx
           for spk in packages/syndirstat/*.spk; do
             tar -tf "$spk" | grep -q "INFO"
             tar -tf "$spk" | grep -q "package.tgz"
@@ -81,8 +90,22 @@ jobs:
             tar -xOf "$spk" package.tgz | tar -tz | grep -q "bin/syndirstat"
             tar -xOf "$spk" package.tgz | tar -tz | grep -q "bin/syndirstat-tui"
             tar -xOf "$spk" package.tgz | tar -tz | grep -q "bin/ffmpeg"
+            tar -xOf "$spk" package.tgz | tar -tz | grep -q "models/mobilenetv3.onnx"
             tar -xOf "$spk" package.tgz | tar -tz | grep -q "THIRD_PARTY_LICENSES.txt"
           done
+
+      - name: Upload Docker runtime assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-runtime-assets
+          path: |
+            build/bin/syndirstat-amd64
+            build/bin/syndirstat-arm64
+            build/bin/syndirstat-tui-amd64
+            build/bin/syndirstat-tui-arm64
+            build/models/mobilenetv3.onnx
+          retention-days: 1
+          if-no-files-found: error
 
   docker-ghcr:
     name: Build & Push Multi-Arch GHCR Image
@@ -93,6 +116,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download pre-built Docker runtime assets
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-runtime-assets
+          path: build
+
+      - name: Verify Docker runtime asset permissions
+        run: |
+          chmod 755 build/bin/syndirstat-amd64 build/bin/syndirstat-arm64 build/bin/syndirstat-tui-amd64 build/bin/syndirstat-tui-arm64
+          chmod 644 build/models/mobilenetv3.onnx
+          ls -lh build/bin build/models
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -111,9 +146,9 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: packaging/Dockerfile
+          file: packaging/Dockerfile.ci
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/cwmoriarty/syndirstat:3.0.0
+            ghcr.io/cwmoriarty/syndirstat:3.1.0
             ghcr.io/cwmoriarty/syndirstat:latest

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -638,9 +639,47 @@ fn real_inspect_extents(_path: &Path, logical_size: u64) -> io::Result<ExtentSum
     })
 }
 
+/// Opens `path` as a regular file without following symlinks (`O_NOFOLLOW` on Unix)
+/// and verifies the opened file descriptor is a regular file via `fstat`.
+pub fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<(File, fs::Metadata)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path is not a regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: `fd` is a valid open file descriptor and clearing `O_NONBLOCK` restores standard blocking I/O on the verified regular file.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok((file, meta))
+}
+
 #[cfg(target_os = "linux")]
 fn real_dedupe_extents(keeper: &Path, target: &Path, len: u64) -> io::Result<u64> {
-    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
 
     #[allow(non_upper_case_globals)]
@@ -675,8 +714,20 @@ fn real_dedupe_extents(keeper: &Path, target: &Path, len: u64) -> io::Result<u64
         return Ok(0);
     }
 
-    let src_file = File::open(keeper)?;
-    let dst_file = OpenOptions::new().read(true).write(true).open(target)?;
+    let (src_file, src_meta) = open_regular_nofollow(keeper, false)?;
+    let (dst_file, dst_meta) = open_regular_nofollow(target, true)?;
+    if src_meta.len() != len || dst_meta.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file length changed before FIDEDUPERange",
+        ));
+    }
+    if (src_meta.dev(), src_meta.ino()) == (dst_meta.dev(), dst_meta.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "keeper and target resolve to the same inode",
+        ));
+    }
     let src_fd = src_file.as_raw_fd();
     let dst_fd = dst_file.as_raw_fd() as i64;
 
@@ -921,5 +972,39 @@ mod tests {
             std::os::unix::fs::symlink(&sda5, &dev_symlink).unwrap();
             assert!(sysfs_block_is_rotational(&dev_symlink));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("real.txt");
+        let link_file = dir.path().join("link.txt");
+        std::fs::write(&real_file, b"hello").unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        let err = open_regular_nofollow(&link_file, false).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        let dir_err = open_regular_nofollow(dir.path(), false).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        let (_file, meta) = open_regular_nofollow(&real_file, false).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.len(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        let c_fifo = path_to_cstring(&fifo).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path for creating a temporary test FIFO.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let err = open_regular_nofollow(&fifo, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

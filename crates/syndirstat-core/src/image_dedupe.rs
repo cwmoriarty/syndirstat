@@ -4,11 +4,16 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "onnx")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
+#[cfg(feature = "onnx")]
+use tract_onnx::prelude::*;
 
 use crate::db::Database;
 use crate::dedupe::{
@@ -30,8 +35,122 @@ const THUMB_SIZE: usize = 32;
 const THUMB_BYTES: usize = THUMB_SIZE * THUMB_SIZE;
 const HAAR_TOP_COEFFS: usize = 40;
 const CNN_DIM: usize = 128;
+#[cfg(feature = "onnx")]
+const ONNX_INPUT_SIZE: u32 = 224;
+#[cfg(feature = "onnx")]
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+#[cfg(feature = "onnx")]
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const SIG_BLOB_MAGIC: &[u8; 4] = b"SDSI";
 const SIG_BLOB_VERSION: u8 = 1;
+
+#[cfg(feature = "onnx")]
+struct OnnxEmbedder {
+    runnable: Arc<TypedRunnableModel>,
+    output_dim: usize,
+}
+
+#[cfg(feature = "onnx")]
+impl OnnxEmbedder {
+    fn load(path: &Path) -> Option<Self> {
+        let model = tract_onnx::onnx()
+            .model_for_path(path)
+            .ok()?
+            .with_input_fact(0, f32::fact([1, 3, 224, 224]).into())
+            .ok()?
+            .into_optimized()
+            .ok()?;
+        let output_dim = model
+            .output_fact(0)
+            .ok()?
+            .shape
+            .as_concrete()?
+            .iter()
+            .product::<usize>();
+        if output_dim == 0 {
+            return None;
+        }
+        let runnable = model.into_runnable().ok()?;
+        Some(Self {
+            runnable,
+            output_dim,
+        })
+    }
+
+    fn embed(&self, img: &DynamicImage) -> Option<Vec<f32>> {
+        let side = ONNX_INPUT_SIZE as usize;
+        let plane_len = side * side;
+        let rgb = img
+            .resize_exact(ONNX_INPUT_SIZE, ONNX_INPUT_SIZE, FilterType::Triangle)
+            .to_rgb8();
+        let raw = rgb.as_raw();
+        let mut nchw = vec![0.0f32; 3 * plane_len];
+        for idx in 0..plane_len {
+            let base = idx * 3;
+            for ch in 0..3 {
+                let px = f32::from(raw[base + ch]) / 255.0;
+                nchw[ch * plane_len + idx] = (px - IMAGENET_MEAN[ch]) / IMAGENET_STD[ch];
+            }
+        }
+        let tensor = tract_ndarray::Array4::from_shape_vec((1, 3, side, side), nchw)
+            .ok()?
+            .into_tensor();
+        let outputs = self.runnable.run(tvec!(tensor.into())).ok()?;
+        let slice = outputs
+            .first()?
+            .try_as_plain_ram()
+            .ok()?
+            .as_slice::<f32>()
+            .ok()?;
+        let mut vec = slice.to_vec();
+        let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return None;
+        }
+        for v in &mut vec {
+            *v /= norm;
+        }
+        Some(vec)
+    }
+}
+
+#[cfg(feature = "onnx")]
+type CachedOnnxRunner = Option<(PathBuf, Arc<OnnxEmbedder>)>;
+
+#[cfg(feature = "onnx")]
+static ONNX_RUNNER: OnceLock<Mutex<CachedOnnxRunner>> = OnceLock::new();
+
+#[cfg(feature = "onnx")]
+fn get_onnx_embedder() -> Option<Arc<OnnxEmbedder>> {
+    let model_path = crate::video_dedupe::probe_onnx_model_path()?;
+    let cache = ONNX_RUNNER.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().expect("onnx embedder cache mutex poisoned");
+    if let Some((cached_path, embedder)) = guard.as_ref()
+        && *cached_path == model_path
+    {
+        return Some(Arc::clone(embedder));
+    }
+    let embedder = Arc::new(OnnxEmbedder::load(&model_path)?);
+    *guard = Some((model_path, Arc::clone(&embedder)));
+    Some(embedder)
+}
+
+#[cfg(not(feature = "onnx"))]
+struct OnnxEmbedder {
+    output_dim: usize,
+}
+
+#[cfg(not(feature = "onnx"))]
+impl OnnxEmbedder {
+    fn embed(&self, _img: &DynamicImage) -> Option<Vec<f32>> {
+        None
+    }
+}
+
+#[cfg(not(feature = "onnx"))]
+fn get_onnx_embedder() -> Option<Arc<OnnxEmbedder>> {
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImageCodecKind {
@@ -339,6 +458,7 @@ fn decode_signature_blob(
     blob: &[u8],
     hash_type: ImageHashType,
     hash_bits: u16,
+    expected_cnn_dim: usize,
 ) -> Option<(ParsedSignature, [u8; THUMB_BYTES])> {
     if blob.len() < 10 + THUMB_BYTES || &blob[0..4] != SIG_BLOB_MAGIC || blob[4] != SIG_BLOB_VERSION
     {
@@ -361,7 +481,7 @@ fn decode_signature_blob(
             ParsedSignature::Haar(Box::new(HaarSignature::from_bytes(payload)?))
         }
         (ImageHashType::Cnn, 3) => {
-            if payload.len() != CNN_DIM * 4 {
+            if payload.len() != expected_cnn_dim * 4 {
                 return None;
             }
             let (chunks, rem) = payload.as_chunks::<4>();
@@ -635,6 +755,17 @@ pub fn find_image_duplicates(
     let started = Instant::now();
     let effective_bits = params.effective_hash_bits();
     let effective_sim = params.effective_similarity_pct();
+    let onnx_embedder = if params.hash_type == ImageHashType::Cnn {
+        get_onnx_embedder()
+    } else {
+        None
+    };
+    let db_hash_type = if params.hash_type == ImageHashType::Cnn && onnx_embedder.is_some() {
+        "cnn_onnx"
+    } else {
+        params.hash_type.as_str()
+    };
+    let expected_cnn_dim = onnx_embedder.as_ref().map_or(CNN_DIM, |e| e.output_dim);
 
     let mut report = DuplicateReport {
         snapshot_id: snap.id.clone(),
@@ -743,7 +874,7 @@ pub fn find_image_duplicates(
                 mtime_ns,
                 f.scan_size,
                 "image",
-                params.hash_type.as_str(),
+                db_hash_type,
                 effective_bits,
             )
             && !(params.flag_corrupt_jpeg
@@ -751,9 +882,12 @@ pub fn find_image_duplicates(
                 && cached.corrupt_reason.is_none()
                 && cached.corrupt)
         {
-            if let Some((sig, thumb)) =
-                decode_signature_blob(&cached.signature_blob, params.hash_type, effective_bits)
-            {
+            if let Some((sig, thumb)) = decode_signature_blob(
+                &cached.signature_blob,
+                params.hash_type,
+                effective_bits,
+                expected_cnn_dim,
+            ) {
                 let lossless = if codec == ImageCodecKind::Webp {
                     // Preserve lossless status if needed; non-cached reads inspect header.
                     cached.codec.as_deref() == Some("webp_lossless")
@@ -841,6 +975,7 @@ pub fn find_image_duplicates(
         let bytes_counter = AtomicU64::new(0);
         let hash_type = params.hash_type;
         let flag_corrupt_jpeg = params.flag_corrupt_jpeg;
+        let onnx_ref = onnx_embedder.as_deref();
 
         let outcomes = scheduler
             .execute_reads(sched_list, |item, buf| {
@@ -853,6 +988,7 @@ pub fn find_image_duplicates(
                     hash_type,
                     effective_bits,
                     flag_corrupt_jpeg,
+                    onnx_ref,
                     cancel,
                     buf,
                 );
@@ -912,7 +1048,7 @@ pub fn find_image_duplicates(
                             ),
                             size: proc_img.file.scan_size,
                             kind: "image".to_string(),
-                            hash_type: params.hash_type.as_str().to_string(),
+                            hash_type: db_hash_type.to_string(),
                             hash_bits: effective_bits,
                             signature_blob: blob,
                             width: proc_img.width,
@@ -1059,6 +1195,7 @@ pub fn find_image_duplicates(
             }
         }
         ImageHashType::Cnn => {
+            let skip_ssim = onnx_embedder.is_some();
             let min_cos = (effective_sim / 100.0).clamp(0.0, 1.0);
             let max_euclid = (2.0 * (1.0 - min_cos)).max(0.0).sqrt();
             let cnn_indices: Vec<usize> = hashable_indices
@@ -1081,7 +1218,12 @@ pub fn find_image_duplicates(
                 for (other_idx, dist) in hits {
                     if idx < other_idx
                         && uf.find(idx) != uf.find(other_idx)
-                        && verify_thumbnail_pair(&processed[idx], &processed[other_idx], min_ssim)
+                        && (skip_ssim
+                            || verify_thumbnail_pair(
+                                &processed[idx],
+                                &processed[other_idx],
+                                min_ssim,
+                            ))
                     {
                         let cos_sim = (1.0 - (dist * dist) / 2.0).clamp(0.0, 1.0);
                         pair_sims.insert((idx, other_idx), cos_sim * 100.0);
@@ -1250,6 +1392,7 @@ fn read_and_fingerprint_image(
     hash_type: ImageHashType,
     hash_bits: u16,
     flag_corrupt_jpeg: bool,
+    onnx_embedder: Option<&OnnxEmbedder>,
     cancel: &AtomicBool,
     buf: &mut [u8],
 ) -> Result<Option<ProcessedImage>, ReadFailure> {
@@ -1343,7 +1486,7 @@ fn read_and_fingerprint_image(
     let mut thumb = [0u8; THUMB_BYTES];
     thumb.copy_from_slice(thumb_img.as_raw());
 
-    let signature = compute_image_signature(&img, &thumb, hash_type, hash_bits);
+    let signature = compute_image_signature(&img, &thumb, hash_type, hash_bits, onnx_embedder);
     let lossless = codec.is_lossless_by_format(Some(&bytes));
 
     Ok(Some(ProcessedImage {
@@ -1599,13 +1742,21 @@ fn compute_image_signature(
     thumb_luma32: &[u8; THUMB_BYTES],
     hash_type: ImageHashType,
     hash_bits: u16,
+    onnx_embedder: Option<&OnnxEmbedder>,
 ) -> ParsedSignature {
     match hash_type {
         ImageHashType::PHash => ParsedSignature::Bit(compute_phash(thumb_luma32, hash_bits)),
         ImageHashType::DHash => ParsedSignature::Bit(compute_dhash(img, hash_bits)),
         ImageHashType::WHash => ParsedSignature::Bit(compute_whash(img, hash_bits)),
         ImageHashType::Haar => ParsedSignature::Haar(Box::new(compute_haar_signature(img))),
-        ImageHashType::Cnn => ParsedSignature::Cnn(compute_cnn_embedding(img)),
+        ImageHashType::Cnn => {
+            if let Some(embedder) = onnx_embedder
+                && let Some(vec) = embedder.embed(img)
+            {
+                return ParsedSignature::Cnn(vec);
+            }
+            ParsedSignature::Cnn(compute_cnn_embedding(img))
+        }
     }
 }
 
@@ -1974,6 +2125,9 @@ fn region_hog8(
 
 #[allow(clippy::ptr_arg)]
 fn l2_distance(a: &Vec<f32>, b: &Vec<f32>) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
     a.iter()
         .zip(b.iter())
         .map(|(&x, &y)| {
@@ -2130,7 +2284,7 @@ fn emit_cancelled(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use image::{ImageBuffer, Rgb};
     use tempfile::TempDir;
@@ -2139,6 +2293,37 @@ mod tests {
     use crate::models::ScanOptions;
     use crate::platform::MockPlatform;
     use crate::scanner::Scanner;
+
+    static ONNX_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "onnx")]
+    struct OnnxEnvGuard(Option<std::ffi::OsString>);
+
+    #[cfg(feature = "onnx")]
+    impl OnnxEnvGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("SYNDIRSTAT_ONNX_MODEL");
+            // SAFETY: callers hold `ONNX_ENV_LOCK`, serializing all `SYNDIRSTAT_ONNX_MODEL` reads/writes in tests.
+            unsafe {
+                std::env::set_var("SYNDIRSTAT_ONNX_MODEL", path);
+            }
+            Self(prev)
+        }
+    }
+
+    #[cfg(feature = "onnx")]
+    impl Drop for OnnxEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold `ONNX_ENV_LOCK`, serializing all `SYNDIRSTAT_ONNX_MODEL` reads/writes in tests.
+            unsafe {
+                if let Some(val) = self.0.take() {
+                    std::env::set_var("SYNDIRSTAT_ONNX_MODEL", val);
+                } else {
+                    std::env::remove_var("SYNDIRSTAT_ONNX_MODEL");
+                }
+            }
+        }
+    }
 
     fn generate_landscape_photo(w: u32, h: u32) -> DynamicImage {
         let img = ImageBuffer::from_fn(w, h, |x, y| {
@@ -2240,6 +2425,7 @@ mod tests {
 
     #[test]
     fn resized_copy_matches_and_unrelated_image_rejected_across_all_algorithms() {
+        let _env_guard = ONNX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let orig = generate_landscape_photo(256, 192);
         let resized = orig.resize_exact(128, 96, FilterType::Lanczos3);
@@ -2512,5 +2698,143 @@ mod tests {
         // Original 240x120 rotated 90° clockwise becomes portrait 120x240, resized to max_dim 64 -> 32x64.
         assert_eq!(decoded.width(), 32);
         assert_eq!(decoded.height(), 64);
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn onnx_mobilenetv3_matches_cropped_photo_and_separates_cache_key_from_spatial_hog() {
+        let _env_guard = ONNX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/models/mobilenetv3.onnx")
+            .canonicalize()
+            .expect("build/models/mobilenetv3.onnx must exist (run scripts/fetch-onnx-model.sh)");
+        let _env_restore = OnnxEnvGuard::set(&model_path);
+
+        let caps = crate::video_dedupe::probe_media_capabilities();
+        assert!(caps.onnx_model_available);
+        assert_eq!(caps.onnx_backend, "mobilenetv3_onnx");
+        assert_eq!(
+            crate::video_dedupe::probe_onnx_model_path().as_deref(),
+            Some(model_path.as_path())
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_unchecked_for_test(&tmp.path().join("db")).unwrap();
+        let img_dir = tmp.path().join("photos");
+        fs::create_dir_all(&img_dir).unwrap();
+
+        let orig = generate_landscape_photo(256, 192);
+        let cropped = orig.crop_imm(20, 15, 216, 162);
+        let unrelated = generate_unrelated_checker_photo(256, 192);
+
+        let orig_path = img_dir.join("orig.png");
+        let cropped_path = img_dir.join("cropped.jpg");
+        let unrelated_path = img_dir.join("unrelated.png");
+
+        orig.save(&orig_path).unwrap();
+        cropped.save(&cropped_path).unwrap();
+        unrelated.save(&unrelated_path).unwrap();
+
+        let snap = scan_temp_root(&img_dir);
+        let (_, entries) =
+            collect_matching_files(&snap.tree, &img_dir, None, true, false, |_, _| true);
+        let orig_entry = entries
+            .into_iter()
+            .find(|f| f.path == orig_path)
+            .expect("orig in snapshot");
+        let orig_mtime_ns = combine_mtime_ns(orig_entry.scan_mtime_sec, orig_entry.scan_mtime_nsec);
+
+        // Pre-populate a legacy 128-D spatial-HOG "cnn" row in SQLite to verify zero collision
+        // with "cnn_onnx".
+        let legacy_blob = encode_signature_blob(
+            &ParsedSignature::Cnn(vec![0.1f32; CNN_DIM]),
+            &[0u8; THUMB_BYTES],
+        );
+        let legacy_row = MediaSignatureRow {
+            path: orig_path.to_string_lossy().into_owned(),
+            mtime_ns: orig_mtime_ns,
+            size: orig_entry.scan_size,
+            kind: "image".to_string(),
+            hash_type: "cnn".to_string(),
+            hash_bits: 256,
+            signature_blob: legacy_blob,
+            width: Some(256),
+            height: Some(192),
+            duration_ms: None,
+            codec: Some("png".to_string()),
+            bitrate: None,
+            exif_fields: 0,
+            exif_timestamp: None,
+            corrupt: false,
+            corrupt_reason: None,
+        };
+        db.put_cached_media_signature(&legacy_row).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let params = ImageDedupeParams {
+            hash_type: ImageHashType::Cnn,
+            hash_bits: 256,
+            similarity_pct: 90.0,
+            ..Default::default()
+        };
+
+        let r1 = find_image_duplicates(
+            &cancel,
+            &snap,
+            &params,
+            Some(&db),
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r1.files_hashed, 3);
+        assert_eq!(r1.groups.len(), 1);
+        let grp = &r1.groups[0];
+        assert_eq!(grp.items.len(), 2);
+        let matched: HashSet<&str> = grp.items.iter().map(|i| i.path.as_str()).collect();
+        assert!(matched.contains(orig_path.to_str().unwrap()));
+        assert!(matched.contains(cropped_path.to_str().unwrap()));
+        assert!(!matched.contains(unrelated_path.to_str().unwrap()));
+
+        // Verify "cnn_onnx" row was stored separately and legacy "cnn" row remained untouched.
+        let onnx_cached = db
+            .get_cached_media_signature(
+                &orig_path.to_string_lossy(),
+                orig_mtime_ns,
+                orig_entry.scan_size,
+                "image",
+                "cnn_onnx",
+                256,
+            )
+            .unwrap()
+            .expect("cnn_onnx row cached");
+        assert_eq!(
+            onnx_cached.signature_blob.len(),
+            10 + 1024 * 4 + THUMB_BYTES
+        );
+        let legacy_still_there = db
+            .get_cached_media_signature(
+                &orig_path.to_string_lossy(),
+                orig_mtime_ns,
+                orig_entry.scan_size,
+                "image",
+                "cnn",
+                256,
+            )
+            .unwrap();
+        assert_eq!(legacy_still_there, Some(legacy_row));
+
+        // Second run hits SQLite "cnn_onnx" cache with zero hashing.
+        let r2 = find_image_duplicates(
+            &cancel,
+            &snap,
+            &params,
+            Some(&db),
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r2.files_hashed, 0);
+        assert_eq!(r2.groups.len(), 1);
     }
 }

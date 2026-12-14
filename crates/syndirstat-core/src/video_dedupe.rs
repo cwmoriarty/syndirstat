@@ -17,6 +17,7 @@ use crate::io_sched::{Cancelled, IoScheduler, ScheduledFile};
 use crate::models::{
     DedupeGroupKind, DedupeMode, DedupeProgress, DuplicateGroup, DuplicateItem, DuplicateReport,
     HashAlgo, HwAccelMode, MediaCapabilities, MediaSignatureRow, ScanSnapshot, VideoDedupeParams,
+    VideoStoryboard,
 };
 use crate::platform::{ExtentSummary, PlatformOps};
 use crate::remediate::{KeepPolicy, apply_keep_policy};
@@ -35,6 +36,15 @@ const MAX_RAWVIDEO_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PCM_BYTES: usize = 32 * 1024 * 1024;
 const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_DECODE_TIMEOUT: Duration = Duration::from_secs(45);
+
+const STORYBOARD_TILE_WIDTH: u32 = 160;
+const STORYBOARD_TILE_HEIGHT: u32 = 90;
+const STORYBOARD_MIN_FRAMES: u8 = 3;
+const STORYBOARD_MAX_FRAMES: u8 = 8;
+const STORYBOARD_DEFAULT_FRAMES: u8 = 5;
+const STORYBOARD_JPEG_QUALITY: u8 = 80;
+const STORYBOARD_MAX_STDOUT_BYTES: usize = 256 * 1024;
+const STORYBOARD_TIMEOUT: Duration = Duration::from_secs(15);
 
 const AUDIO_SAMPLE_RATE: u32 = 11_025;
 const CHROMA_HOP_SECS: f32 = 0.25;
@@ -107,7 +117,14 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
     let path_env = std::env::var_os("PATH");
     let fallbacks: Vec<&Path> = FFMPEG_FALLBACK_PATHS.iter().map(Path::new).collect();
 
-    let onnx_model_available = probe_onnx_model(exe_dir.as_deref());
+    let onnx_model_available =
+        cfg!(feature = "onnx") && probe_onnx_model_path_with_exe(exe_dir.as_deref()).is_some();
+    let onnx_backend = if onnx_model_available {
+        "mobilenetv3_onnx"
+    } else {
+        "spatial_hog_fallback"
+    }
+    .to_string();
     let dri_available = Path::new("/dev/dri/renderD128").exists();
     let candidates =
         collect_ffmpeg_candidates_in(exe_dir.as_deref(), path_env.as_deref(), &fallbacks);
@@ -147,6 +164,7 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
             vaapi: false,
             qsv: false,
             onnx_model_available,
+            onnx_backend,
         };
     };
 
@@ -160,20 +178,37 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
         vaapi,
         qsv,
         onnx_model_available,
+        onnx_backend,
     }
 }
 
-fn probe_onnx_model(exe_dir: Option<&Path>) -> bool {
+/// Discovers the bundled or overridden `MobileNetV3` ONNX model path, if present.
+pub fn probe_onnx_model_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    probe_onnx_model_path_with_exe(exe_dir.as_deref())
+}
+
+fn probe_onnx_model_path_with_exe(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Some(raw) = std::env::var_os("SYNDIRSTAT_ONNX_MODEL")
+        && !raw.is_empty()
+    {
+        candidates.push(PathBuf::from(raw));
+    }
     if let Some(dir) = exe_dir {
         candidates.push(dir.join("models").join("mobilenetv3.onnx"));
-        candidates.push(dir.join("models").join("mobilenet.onnx"));
-        candidates.push(dir.join("mobilenet.onnx"));
+        candidates.push(dir.join("..").join("models").join("mobilenetv3.onnx"));
     }
     candidates.push(PathBuf::from(
         "/var/packages/syn-dirstat/target/models/mobilenetv3.onnx",
     ));
-    candidates.into_iter().any(|p| p.is_file())
+    candidates.push(PathBuf::from(
+        "/usr/local/share/syndirstat/models/mobilenetv3.onnx",
+    ));
+    candidates.push(PathBuf::from("build/models/mobilenetv3.onnx"));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn collect_ffmpeg_candidates_in(
@@ -204,7 +239,15 @@ fn collect_ffmpeg_candidates_in(
     out
 }
 
-#[cfg(test)]
+fn find_ffmpeg_binary() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    let fallbacks: Vec<&Path> = FFMPEG_FALLBACK_PATHS.iter().map(Path::new).collect();
+    find_ffmpeg_binary_in(exe_dir.as_deref(), path_env.as_deref(), &fallbacks)
+}
+
 fn find_ffmpeg_binary_in(
     exe_dir: Option<&Path>,
     path_env: Option<&OsStr>,
@@ -281,6 +324,298 @@ pub fn parse_hwaccels_output(output: &str) -> Vec<String> {
         }
     }
     methods
+}
+
+/// Generates a horizontal `(frames * 160) × 90` JPEG contact-sheet storyboard for a video.
+pub fn generate_video_storyboard(
+    path: &Path,
+    frames: u8,
+    known_duration_ms: Option<u64>,
+) -> Result<VideoStoryboard, String> {
+    let ffmpeg_path = find_ffmpeg_binary().ok_or_else(|| {
+        "ffmpeg not found; video storyboard generation requires bundled or system ffmpeg"
+            .to_string()
+    })?;
+    generate_video_storyboard_with_ffmpeg(&ffmpeg_path, path, frames, known_duration_ms)
+}
+
+fn generate_video_storyboard_with_ffmpeg(
+    ffmpeg_path: &Path,
+    path: &Path,
+    frames: u8,
+    known_duration_ms: Option<u64>,
+) -> Result<VideoStoryboard, String> {
+    let frames = if frames == 0 {
+        STORYBOARD_DEFAULT_FRAMES
+    } else {
+        frames.clamp(STORYBOARD_MIN_FRAMES, STORYBOARD_MAX_FRAMES)
+    };
+
+    crate::platform::open_regular_nofollow(path, false)
+        .map_err(|e| format!("unable to open video file safely: {e}"))?;
+
+    let file_uri = canonical_file_uri(path);
+    let cancel = AtomicBool::new(false);
+
+    let probe_args = [
+        OsStr::new("-hide_banner"),
+        OsStr::new("-nostdin"),
+        OsStr::new("-protocol_whitelist"),
+        OsStr::new("file"),
+        OsStr::new("-i"),
+        file_uri.as_os_str(),
+    ];
+    let probe_out = run_ffmpeg_bounded(
+        ffmpeg_path,
+        &probe_args,
+        64 * 1024,
+        MAX_STDERR_BYTES,
+        STORYBOARD_TIMEOUT,
+        &cancel,
+    )
+    .map_err(|e| format!("ffmpeg metadata probe failed: {e:?}"))?;
+
+    let probe_stderr = String::from_utf8_lossy(&probe_out.stderr);
+    let meta = parse_ffmpeg_metadata(&probe_stderr);
+    if !meta.has_video {
+        return Err(meta
+            .corrupt_reason
+            .unwrap_or_else(|| "no video stream detected".to_string()));
+    }
+
+    let duration_ms = known_duration_ms.filter(|&d| d > 0).or(meta.duration_ms);
+    let (tile_w, tile_h) = compute_storyboard_tile_dims(meta.width, meta.height);
+    let frame_bytes = (tile_w as usize) * (tile_h as usize) * 3;
+    let target_count = usize::from(frames);
+
+    let mut extracted: Vec<Vec<u8>> = Vec::with_capacity(target_count);
+    if let Some(dur_ms) = duration_ms.filter(|&d| d >= 2_000) {
+        let scale_str = format!("scale={tile_w}:{tile_h}");
+        let per_frame_cap = STORYBOARD_MAX_STDOUT_BYTES.min(frame_bytes + 4096);
+        for i in 0..target_count {
+            let t_secs = (dur_ms as f64 / 1000.0) * (i as f64 + 0.5) / (target_count as f64);
+            let ss_str = format!("{t_secs:.3}");
+            let args = [
+                OsStr::new("-hide_banner"),
+                OsStr::new("-nostdin"),
+                OsStr::new("-protocol_whitelist"),
+                OsStr::new("file"),
+                OsStr::new("-ss"),
+                OsStr::new(&ss_str),
+                OsStr::new("-i"),
+                file_uri.as_os_str(),
+                OsStr::new("-an"),
+                OsStr::new("-sn"),
+                OsStr::new("-dn"),
+                OsStr::new("-vf"),
+                OsStr::new(&scale_str),
+                OsStr::new("-frames:v"),
+                OsStr::new("1"),
+                OsStr::new("-f"),
+                OsStr::new("rawvideo"),
+                OsStr::new("-pix_fmt"),
+                OsStr::new("rgb24"),
+                OsStr::new("-"),
+            ];
+            if let Ok(out) = run_ffmpeg_bounded(
+                ffmpeg_path,
+                &args,
+                per_frame_cap,
+                MAX_STDERR_BYTES,
+                STORYBOARD_TIMEOUT,
+                &cancel,
+            ) && out.status.success()
+                && out.stdout.len() >= frame_bytes
+            {
+                extracted.push(out.stdout[..frame_bytes].to_vec());
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        let fps_val = match duration_ms {
+            Some(ms) if ms > 0 => (f64::from(frames) / (ms as f64 / 1000.0)).max(0.5),
+            _ => 1.0,
+        };
+        let vf_fps = format!("fps={fps_val:.4},scale={tile_w}:{tile_h}");
+        let frames_str = frames.to_string();
+        let single_pass_cap = (target_count * frame_bytes + 4096).min(384 * 1024);
+
+        let args_fps = [
+            OsStr::new("-hide_banner"),
+            OsStr::new("-nostdin"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-i"),
+            file_uri.as_os_str(),
+            OsStr::new("-an"),
+            OsStr::new("-sn"),
+            OsStr::new("-dn"),
+            OsStr::new("-vf"),
+            OsStr::new(&vf_fps),
+            OsStr::new("-frames:v"),
+            OsStr::new(&frames_str),
+            OsStr::new("-f"),
+            OsStr::new("rawvideo"),
+            OsStr::new("-pix_fmt"),
+            OsStr::new("rgb24"),
+            OsStr::new("-"),
+        ];
+        if let Ok(out) = run_ffmpeg_bounded(
+            ffmpeg_path,
+            &args_fps,
+            single_pass_cap,
+            MAX_STDERR_BYTES,
+            STORYBOARD_TIMEOUT,
+            &cancel,
+        ) && out.status.success()
+        {
+            for chunk in out.stdout.chunks_exact(frame_bytes).take(target_count) {
+                extracted.push(chunk.to_vec());
+            }
+        }
+
+        if extracted.is_empty() {
+            let vf_plain = format!("scale={tile_w}:{tile_h}");
+            let args_plain = [
+                OsStr::new("-hide_banner"),
+                OsStr::new("-nostdin"),
+                OsStr::new("-protocol_whitelist"),
+                OsStr::new("file"),
+                OsStr::new("-i"),
+                file_uri.as_os_str(),
+                OsStr::new("-an"),
+                OsStr::new("-sn"),
+                OsStr::new("-dn"),
+                OsStr::new("-vf"),
+                OsStr::new(&vf_plain),
+                OsStr::new("-frames:v"),
+                OsStr::new(&frames_str),
+                OsStr::new("-f"),
+                OsStr::new("rawvideo"),
+                OsStr::new("-pix_fmt"),
+                OsStr::new("rgb24"),
+                OsStr::new("-"),
+            ];
+            let out = run_ffmpeg_bounded(
+                ffmpeg_path,
+                &args_plain,
+                single_pass_cap,
+                MAX_STDERR_BYTES,
+                STORYBOARD_TIMEOUT,
+                &cancel,
+            )
+            .map_err(|e| format!("ffmpeg storyboard decode failed: {e:?}"))?;
+            if out.status.success() {
+                for chunk in out.stdout.chunks_exact(frame_bytes).take(target_count) {
+                    extracted.push(chunk.to_vec());
+                }
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        return Err("failed to decode any video frames for storyboard".to_string());
+    }
+
+    let padded_frames: Vec<Vec<u8>> = if extracted.len() == target_count {
+        extracted
+    } else {
+        (0..target_count)
+            .map(|i| {
+                let src_idx = i * extracted.len() / target_count;
+                extracted[src_idx].clone()
+            })
+            .collect()
+    };
+
+    let jpeg_bytes = stitch_storyboard_frames(&padded_frames, tile_w, tile_h)?;
+    Ok(VideoStoryboard {
+        frames,
+        duration_ms: duration_ms.unwrap_or(0),
+        jpeg_bytes,
+    })
+}
+
+fn compute_storyboard_tile_dims(src_w: Option<u32>, src_h: Option<u32>) -> (u32, u32) {
+    let (Some(w), Some(h)) = (src_w, src_h) else {
+        return (STORYBOARD_TILE_WIDTH, STORYBOARD_TILE_HEIGHT);
+    };
+    if w == 0 || h == 0 {
+        return (STORYBOARD_TILE_WIDTH, STORYBOARD_TILE_HEIGHT);
+    }
+    let (tw, th) = if u64::from(w) * u64::from(STORYBOARD_TILE_HEIGHT)
+        >= u64::from(STORYBOARD_TILE_WIDTH) * u64::from(h)
+    {
+        let scaled_h =
+            (f64::from(h) * f64::from(STORYBOARD_TILE_WIDTH) / f64::from(w)).round() as u32;
+        (STORYBOARD_TILE_WIDTH, scaled_h)
+    } else {
+        let scaled_w =
+            (f64::from(w) * f64::from(STORYBOARD_TILE_HEIGHT) / f64::from(h)).round() as u32;
+        (scaled_w, STORYBOARD_TILE_HEIGHT)
+    };
+    let even_w = (tw & !1).clamp(2, STORYBOARD_TILE_WIDTH);
+    let even_h = (th & !1).clamp(2, STORYBOARD_TILE_HEIGHT);
+    (even_w, even_h)
+}
+
+/// Stitches `tile_w × tile_h` RGB24 frames horizontally into a `(frames * 160) × 90`
+/// letterboxed contact-sheet JPEG (quality 80).
+pub fn stitch_storyboard_frames(
+    frames: &[Vec<u8>],
+    tile_w: u32,
+    tile_h: u32,
+) -> Result<Vec<u8>, String> {
+    if frames.is_empty() {
+        return Err("no frames to stitch into storyboard".to_string());
+    }
+    if tile_w == 0
+        || tile_w > STORYBOARD_TILE_WIDTH
+        || tile_h == 0
+        || tile_h > STORYBOARD_TILE_HEIGHT
+    {
+        return Err(format!(
+            "invalid storyboard tile dimensions {tile_w}x{tile_h}"
+        ));
+    }
+    let expected_len = (tile_w as usize)
+        .checked_mul(tile_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "storyboard tile size overflow".to_string())?;
+
+    let total_w = (frames.len() as u32)
+        .checked_mul(STORYBOARD_TILE_WIDTH)
+        .ok_or_else(|| "storyboard canvas width overflow".to_string())?;
+    let mut canvas = image::RgbImage::new(total_w, STORYBOARD_TILE_HEIGHT);
+    let x_off = (STORYBOARD_TILE_WIDTH - tile_w) / 2;
+    let y_off = (STORYBOARD_TILE_HEIGHT - tile_h) / 2;
+
+    for (idx, frame_bytes) in frames.iter().enumerate() {
+        if frame_bytes.len() != expected_len {
+            return Err(format!(
+                "storyboard frame {idx} byte length mismatch: expected {expected_len}, got {}",
+                frame_bytes.len()
+            ));
+        }
+        let tile = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(
+            tile_w,
+            tile_h,
+            frame_bytes.as_slice(),
+        )
+        .ok_or_else(|| "failed to view raw RGB24 storyboard tile".to_string())?;
+        let tile_x = (idx as u32) * STORYBOARD_TILE_WIDTH + x_off;
+        image::imageops::replace(&mut canvas, &tile, i64::from(tile_x), i64::from(y_off));
+    }
+
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    let enc =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, STORYBOARD_JPEG_QUALITY);
+    canvas
+        .write_with_encoder(enc)
+        .map_err(|e| format!("storyboard jpeg encode failed: {e}"))?;
+    Ok(out)
 }
 
 /// Runs Tier 3 perceptual video deduplication and optional audio sub-clip alignment.
@@ -2979,5 +3314,143 @@ exit 1
         .unwrap();
         assert_eq!(r2.files_hashed, 0);
         assert_eq!(r2.groups.len(), 1);
+    }
+
+    #[test]
+    fn stitch_storyboard_frames_builds_expected_jpeg_dimensions() {
+        let frames: Vec<Vec<u8>> = (0..5u8)
+            .map(|idx| {
+                let mut buf = vec![0u8; 160 * 90 * 3];
+                for px in buf.as_chunks_mut::<3>().0 {
+                    px[0] = idx.saturating_mul(40);
+                    px[1] = 120;
+                    px[2] = 200u8.saturating_sub(idx.saturating_mul(30));
+                }
+                buf
+            })
+            .collect();
+
+        let jpeg_bytes = stitch_storyboard_frames(&frames, 160, 90).expect("stitch jpeg");
+        assert!(jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+        let decoded = image::load_from_memory_with_format(&jpeg_bytes, image::ImageFormat::Jpeg)
+            .expect("decode stitched storyboard jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (800, 90));
+    }
+
+    #[test]
+    fn storyboard_tile_dims_preserve_aspect_with_even_bounds() {
+        assert_eq!(
+            compute_storyboard_tile_dims(Some(1920), Some(1080)),
+            (160, 90)
+        );
+        assert_eq!(
+            compute_storyboard_tile_dims(Some(1080), Some(1920)),
+            (50, 90)
+        );
+        assert_eq!(
+            compute_storyboard_tile_dims(Some(640), Some(480)),
+            (120, 90)
+        );
+        assert_eq!(
+            compute_storyboard_tile_dims(Some(1920), Some(800)),
+            (160, 66)
+        );
+        assert_eq!(compute_storyboard_tile_dims(None, None), (160, 90));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generate_storyboard_with_mock_ffmpeg_handles_seek_short_clip_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let long_vid = tmp.path().join("portrait_long.mp4");
+        let short_vid = tmp.path().join("short_clip.mp4");
+        let link_vid = tmp.path().join("link.mp4");
+        fs::write(&long_vid, b"long").unwrap();
+        fs::write(&short_vid, b"short").unwrap();
+        std::os::unix::fs::symlink(&long_vid, &link_vid).unwrap();
+
+        let fx_dir = tmp.path().join("fx");
+        fs::create_dir_all(&fx_dir).unwrap();
+        // Portrait 1080x1920 -> tile_w=50, tile_h=90 -> 50*90*3 = 13500 bytes per frame
+        let portrait_frame = vec![0x77u8; 50 * 90 * 3];
+        fs::write(fx_dir.join("portrait.rgb"), &portrait_frame).unwrap();
+        // Short 1920x1080 -> 160*90*3 = 43200 bytes per frame, 5 frames
+        let short_frames = vec![0x33u8; 5 * 160 * 90 * 3];
+        fs::write(fx_dir.join("short5.rgb"), &short_frames).unwrap();
+
+        let shim = tmp.path().join("ffmpeg");
+        let script = format!(
+            r#"#!/bin/sh
+FX="{fx}"
+INPUT=""
+FMT=""
+PREV=""
+for arg in "$@"; do
+  case "$PREV" in
+    -i) INPUT="$arg" ;;
+    -f) FMT="$arg" ;;
+  esac
+  PREV="$arg"
+done
+BASE=$(basename "$INPUT")
+if [ -z "$FMT" ]; then
+  case "$BASE" in
+    portrait_long.mp4)
+      echo "  Duration: 00:00:10.00, start: 0.000000, bitrate: 3000 kb/s" >&2
+      echo "  Stream #0:0: Video: h264 (High), yuv420p, 1080x1920, 2900 kb/s" >&2
+      exit 1
+      ;;
+    short_clip.mp4)
+      echo "  Duration: 00:00:01.20, start: 0.000000, bitrate: 2000 kb/s" >&2
+      echo "  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 1900 kb/s" >&2
+      exit 1
+      ;;
+  esac
+  exit 1
+fi
+if [ "$FMT" = "rawvideo" ]; then
+  case "$BASE" in
+    portrait_long.mp4) cat "$FX/portrait.rgb" ;;
+    short_clip.mp4) cat "$FX/short5.rgb" ;;
+  esac
+  exit 0
+fi
+exit 1
+"#,
+            fx = fx_dir.display()
+        );
+        fs::write(&shim, script).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlink input must be rejected via O_NOFOLLOW.
+        assert!(generate_video_storyboard_with_ffmpeg(&shim, &link_vid, 5, None).is_err());
+
+        // Long portrait video uses seek loop and produces 800x90 JPEG.
+        let sb_long = generate_video_storyboard_with_ffmpeg(&shim, &long_vid, 5, None).unwrap();
+        assert_eq!(sb_long.frames, 5);
+        assert_eq!(sb_long.duration_ms, 10_000);
+        let img_long =
+            image::load_from_memory_with_format(&sb_long.jpeg_bytes, image::ImageFormat::Jpeg)
+                .unwrap();
+        assert_eq!((img_long.width(), img_long.height()), (800, 90));
+
+        // Short <2s video uses single-pass fps filter and clamps frames=2 -> 3..=8 (3).
+        let sb_short = generate_video_storyboard_with_ffmpeg(&shim, &short_vid, 2, None).unwrap();
+        assert_eq!(sb_short.frames, 3);
+        assert_eq!(sb_short.duration_ms, 1_200);
+        let img_short =
+            image::load_from_memory_with_format(&sb_short.jpeg_bytes, image::ImageFormat::Jpeg)
+                .unwrap();
+        assert_eq!((img_short.width(), img_short.height()), (480, 90));
+    }
+
+    #[cfg(not(feature = "onnx"))]
+    #[test]
+    fn probe_media_capabilities_reports_fallback_without_onnx_feature() {
+        let caps = probe_media_capabilities();
+        assert!(!caps.onnx_model_available);
+        assert_eq!(caps.onnx_backend, "spatial_hog_fallback");
     }
 }

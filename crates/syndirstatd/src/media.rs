@@ -67,6 +67,17 @@ pub struct MediaVideoQuery {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MediaVideoStoryboardQuery {
+    pub path: Option<String>,
+    pub frames: Option<u8>,
+}
+
+const STORYBOARD_DEFAULT_FRAMES: u8 = 5;
+const STORYBOARD_MIN_FRAMES: u8 = 3;
+const STORYBOARD_MAX_FRAMES: u8 = 8;
+
 pub async fn handle_media_capabilities() -> Response {
     match tokio::task::spawn_blocking(probe_media_capabilities).await {
         Ok(caps) => axum::Json(caps).into_response(),
@@ -111,7 +122,7 @@ pub async fn handle_media_image(
     };
 
     let res = tokio::task::spawn_blocking(move || {
-        let canon = resolve_confined_media_path(&state, &raw_path)?;
+        let (canon, lstat_meta) = resolve_confined_media_path(&state, &raw_path)?;
         let ext = canon
             .extension()
             .and_then(|e| e.to_str())
@@ -124,12 +135,7 @@ pub async fn handle_media_image(
             ));
         };
 
-        let meta = std::fs::metadata(&canon).map_err(|e| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Unable to stat image file: {e}"),
-            )
-        })?;
+        let (file, meta) = open_verified_regular_media(&canon, &lstat_meta)?;
         if meta.len() > MAX_IMAGE_PREVIEW_BYTES {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -137,12 +143,6 @@ pub async fn handle_media_image(
             ));
         }
 
-        let file = std::fs::File::open(&canon).map_err(|e| {
-            (
-                StatusCode::FORBIDDEN,
-                format!("Unable to open image file: {e}"),
-            )
-        })?;
         let mut raw_bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_PREVIEW_BYTES) as usize);
         file.take(MAX_IMAGE_PREVIEW_BYTES)
             .read_to_end(&mut raw_bytes)
@@ -201,7 +201,7 @@ pub async fn handle_media_video(
     }
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let canon = resolve_confined_media_path(&state, &raw_path)?;
+        let (canon, lstat_meta) = resolve_confined_media_path(&state, &raw_path)?;
         let ext = canon
             .extension()
             .and_then(|e| e.to_str())
@@ -213,32 +213,18 @@ pub async fn handle_media_video(
                 "Unsupported video file extension".to_string(),
             ));
         };
-        Ok((canon, mime))
+        let (std_file, meta) = open_verified_regular_media(&canon, &lstat_meta)?;
+        Ok((std_file, meta, mime))
     })
     .await;
 
-    let (canon, mime) = match resolved {
-        Ok(Ok(pair)) => pair,
+    let (std_file, meta, mime) = match resolved {
+        Ok(Ok(triple)) => triple,
         Ok(Err((status, msg))) => return api_error(status, msg),
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let mut file = match tokio::fs::File::open(&canon).await {
-        Ok(f) => f,
-        Err(e) => return api_error(StatusCode::NOT_FOUND, format!("Failed to open video: {e}")),
-    };
-    let meta = match file.metadata().await {
-        Ok(m) => m,
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to stat video: {e}"),
-            );
-        }
-    };
-    if !meta.file_type().is_file() {
-        return api_error(StatusCode::FORBIDDEN, "Media path must be a regular file");
-    }
+    let mut file = tokio::fs::File::from_std(std_file);
     let total = meta.len();
 
     if let Some(range_hdr) = headers.get(header::RANGE) {
@@ -296,6 +282,147 @@ pub async fn handle_media_video(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    resp
+}
+
+enum StoryboardLookup {
+    Hit(syndirstat_core::models::VideoStoryboard),
+    Miss {
+        canon: PathBuf,
+        canon_str: String,
+        mtime_ns: i128,
+        size: u64,
+    },
+}
+
+/// Serves a SQLite-cached or on-demand FFmpeg contact-sheet JPEG storyboard for a video.
+pub async fn handle_media_video_storyboard(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<MediaVideoStoryboardQuery>,
+) -> Response {
+    let raw_path = q.path.unwrap_or_default();
+    if raw_path.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Query parameter 'path' is required",
+        );
+    }
+
+    let frames = match q.frames {
+        None | Some(0) => STORYBOARD_DEFAULT_FRAMES,
+        Some(n) => n.clamp(STORYBOARD_MIN_FRAMES, STORYBOARD_MAX_FRAMES),
+    };
+
+    let state_precheck = Arc::clone(&state);
+    let raw_path_precheck = raw_path.clone();
+    let precheck =
+        tokio::task::spawn_blocking(move || -> Result<StoryboardLookup, (StatusCode, String)> {
+            let (canon, lstat_meta) =
+                resolve_confined_media_path(&state_precheck, &raw_path_precheck)?;
+            let ext = canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if video_mime_for_ext(&ext).is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Unsupported video file extension".to_string(),
+                ));
+            }
+
+            let (_std_file, file_meta) = open_verified_regular_media(&canon, &lstat_meta)?;
+            let mtime_ns = metadata_mtime_ns(&file_meta);
+            let size = file_meta.len();
+            let canon_str = canon.to_string_lossy().into_owned();
+            if let Ok(Some(cached)) = state_precheck
+                .db
+                .get_cached_video_storyboard(&canon_str, mtime_ns, size, frames)
+            {
+                return Ok(StoryboardLookup::Hit(cached));
+            }
+
+            let raw_lex_str = lexical_clean(Path::new(&raw_path_precheck))
+                .to_string_lossy()
+                .into_owned();
+            if raw_lex_str != canon_str
+                && let Ok(Some(cached)) = state_precheck.db.get_cached_video_storyboard(
+                    &raw_lex_str,
+                    mtime_ns,
+                    size,
+                    frames,
+                )
+            {
+                return Ok(StoryboardLookup::Hit(cached));
+            }
+
+            Ok(StoryboardLookup::Miss {
+                canon,
+                canon_str,
+                mtime_ns,
+                size,
+            })
+        })
+        .await;
+
+    let sb = match precheck {
+        Ok(Ok(StoryboardLookup::Hit(cached))) => cached,
+        Ok(Ok(StoryboardLookup::Miss {
+            canon,
+            canon_str,
+            mtime_ns,
+            size,
+        })) => {
+            let _decode_permit = match state.image_decode_semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+
+            let state_gen = Arc::clone(&state);
+            let generated = tokio::task::spawn_blocking(move || {
+                if let Ok(Some(cached)) = state_gen
+                    .db
+                    .get_cached_video_storyboard(&canon_str, mtime_ns, size, frames)
+                {
+                    return Ok(cached);
+                }
+                let sb =
+                    syndirstat_core::video_dedupe::generate_video_storyboard(&canon, frames, None)
+                        .map_err(|err| (StatusCode::UNPROCESSABLE_ENTITY, err))?;
+                let _ = state_gen
+                    .db
+                    .put_cached_video_storyboard(&canon_str, mtime_ns, size, &sb);
+                Ok(sb)
+            })
+            .await;
+
+            match generated {
+                Ok(Ok(sb)) => sb,
+                Ok(Err((status, msg))) => return api_error(status, msg),
+                Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        Ok(Err((status, msg))) => return api_error(status, msg),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut resp = (StatusCode::OK, sb.jpeg_bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=600"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&sb.frames.to_string()) {
+        headers.insert("x-storyboard-frames", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&sb.duration_ms.to_string()) {
+        headers.insert("x-storyboard-duration-ms", v);
+    }
     resp
 }
 
@@ -576,7 +703,7 @@ pub(crate) fn has_dsm_internal_segment(path: &Path) -> bool {
 fn resolve_confined_media_path(
     state: &AppState,
     raw_path: &str,
-) -> Result<PathBuf, (StatusCode, String)> {
+) -> Result<(PathBuf, std::fs::Metadata), (StatusCode, String)> {
     let raw = Path::new(raw_path);
     if !raw.is_absolute() {
         return Err((StatusCode::BAD_REQUEST, "Path must be absolute".to_string()));
@@ -585,6 +712,15 @@ fn resolve_confined_media_path(
         return Err((
             StatusCode::FORBIDDEN,
             "DSM internal paths are forbidden".to_string(),
+        ));
+    }
+
+    if let Ok(raw_lstat) = std::fs::symlink_metadata(raw)
+        && raw_lstat.file_type().is_symlink()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Symlink media paths are forbidden".to_string(),
         ));
     }
 
@@ -672,20 +808,72 @@ fn resolve_confined_media_path(
         ));
     }
 
-    let meta = std::fs::metadata(&canon).map_err(|e| {
+    let lstat_meta = std::fs::symlink_metadata(&canon).map_err(|e| {
         (
             StatusCode::NOT_FOUND,
             format!("Unable to stat media file: {e}"),
         )
     })?;
-    if !meta.file_type().is_file() {
+    if lstat_meta.file_type().is_symlink() || !lstat_meta.file_type().is_file() {
         return Err((
             StatusCode::FORBIDDEN,
             "Media path must be a regular file".to_string(),
         ));
     }
 
-    Ok(canon)
+    Ok((canon, lstat_meta))
+}
+
+fn open_verified_regular_media(
+    canon: &Path,
+    expected_lstat: &std::fs::Metadata,
+) -> Result<(std::fs::File, std::fs::Metadata), (StatusCode, String)> {
+    let (file, file_meta) = syndirstat_core::platform::open_regular_nofollow(canon, false)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                (StatusCode::NOT_FOUND, format!("Media file not found: {e}"))
+            }
+            std::io::ErrorKind::InvalidInput => (
+                StatusCode::FORBIDDEN,
+                "Media path must be a regular file".to_string(),
+            ),
+            _ => (
+                StatusCode::FORBIDDEN,
+                format!("Unable to open media file: {e}"),
+            ),
+        })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file_meta.dev() != expected_lstat.dev() || file_meta.ino() != expected_lstat.ino() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Media file changed during open".to_string(),
+            ));
+        }
+    }
+
+    Ok((file, file_meta))
+}
+
+fn metadata_mtime_ns(meta: &std::fs::Metadata) -> i128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(meta.mtime()) * 1_000_000_000
+            + i128::from(meta.mtime_nsec().clamp(0, 999_999_999))
+    }
+    #[cfg(not(unix))]
+    {
+        let secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i128)
+            .unwrap_or(0);
+        secs * 1_000_000_000
+    }
 }
 
 fn image_mime_for_ext(ext: &str) -> Option<&'static str> {

@@ -13,7 +13,7 @@ REPO_ROOT="$(cd "${ROOT_DIR}/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 BUILD_BIN_DIR="${BUILD_DIR}/bin"
 PACKAGING_DIR="${ROOT_DIR}/packaging"
-VERSION="3.0.0"
+VERSION="3.1.0"
 
 if [ -d "${ROOT_DIR}/packages" ]; then
     PACKAGES_OUTPUT="${ROOT_DIR}/packages/syndirstat"
@@ -75,6 +75,7 @@ build_spk() {
     echo ">>> Assembling SPK: ${OUTPUT_SPK} (Target: ${ARCH_NAME})..."
     rm -rf "${WORK_DIR}"
     mkdir -p "${WORK_DIR}/package/bin"
+    mkdir -p "${WORK_DIR}/package/models"
     mkdir -p "${WORK_DIR}/package/ui/images"
     mkdir -p "${WORK_DIR}/scripts"
     mkdir -p "${WORK_DIR}/conf"
@@ -94,7 +95,14 @@ build_spk() {
         done
     fi
 
-    # 1b. Include third-party license notices
+    # 1b. Copy bundled MobileNetV3-Small ONNX model
+    if [ ! -f "${BUILD_DIR}/models/mobilenetv3.onnx" ]; then
+        "${SCRIPT_DIR}/fetch-onnx-model.sh"
+    fi
+    cp "${BUILD_DIR}/models/mobilenetv3.onnx" "${WORK_DIR}/package/models/mobilenetv3.onnx"
+    chmod 644 "${WORK_DIR}/package/models/mobilenetv3.onnx"
+
+    # 1c. Include third-party license notices
     cat << 'EOF' > "${WORK_DIR}/package/THIRD_PARTY_LICENSES.txt"
 SynDirStat Third-Party Software Notices
 =======================================
@@ -104,6 +112,12 @@ SynDirStat Third-Party Software Notices
    License: GNU Lesser General Public License v2.1 (LGPLv2.1)
    License text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
    Corresponding source: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+
+2. MobileNetV3-Small ONNX Feature Extractor (Apache-2.0)
+   Bundled model: models/mobilenetv3.onnx (mnv3s_feat_fp16.onnx, 1024-D penultimate features)
+   Upstream weights: timm/mobilenetv3_small_100.lamb_in1k (Apache License 2.0)
+   ONNX export: https://huggingface.co/t9749/mobilenetv3-small-features-onnx (Apache License 2.0)
+   License text: https://www.apache.org/licenses/LICENSE-2.0
 EOF
 
     # 2. Copy UI config and multi-resolution icons

@@ -192,7 +192,7 @@ fn default_schedule_hour() -> i32 {
     3
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanSchedule {
     #[serde(default)]
     pub id: String,
@@ -217,6 +217,18 @@ pub struct ScanSchedule {
     pub last_error: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dedupe_mode: Option<DedupeMode>,
+    #[serde(default)]
+    pub dedupe_alert_gb: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dedupe_groups: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dedupe_reclaimable_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dedupe_at: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_dedupe_note: String,
 }
 
 impl Default for ScanSchedule {
@@ -234,6 +246,12 @@ impl Default for ScanSchedule {
             last_status: String::new(),
             last_error: String::new(),
             created_at: String::new(),
+            auto_dedupe_mode: None,
+            dedupe_alert_gb: 0.0,
+            last_dedupe_groups: None,
+            last_dedupe_reclaimable_bytes: None,
+            last_dedupe_at: None,
+            last_dedupe_note: String::new(),
         }
     }
 }
@@ -862,6 +880,15 @@ pub struct MediaCapabilities {
     pub vaapi: bool,
     pub qsv: bool,
     pub onnx_model_available: bool,
+    #[serde(default)]
+    pub onnx_backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStoryboard {
+    pub frames: u8,
+    pub duration_ms: u64,
+    pub jpeg_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

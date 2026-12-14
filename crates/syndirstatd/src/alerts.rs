@@ -5,7 +5,9 @@ use std::time::Duration;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use serde::Serialize;
-use syndirstat_core::models::{AlertConfig, ScanSnapshot, SnapshotSummary, now_rfc3339};
+use syndirstat_core::models::{
+    AlertConfig, DedupeMode, ScanSnapshot, SnapshotSummary, now_rfc3339,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -72,6 +74,20 @@ pub struct AlertPayload {
     pub timestamp: String,
     pub text: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DedupeDigestPayload {
+    event: String,
+    app: String,
+    root_path: String,
+    mode: DedupeMode,
+    groups_count: usize,
+    physical_reclaimable_bytes: u64,
+    bloat_total_bytes: u64,
+    timestamp: String,
+    text: String,
+    content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +292,46 @@ pub async fn send_test_with_local_policy(
     post_json_with_local_policy(&clean, &payload, allow_local_webhooks).await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn send_dedupe_digest_with_local_policy(
+    webhook_url: &str,
+    root_path: &str,
+    mode: DedupeMode,
+    groups_count: usize,
+    physical_reclaimable_bytes: u64,
+    bloat_total_bytes: u64,
+    allow_local: bool,
+) -> Result<(), String> {
+    let clean = validate_webhook_url(webhook_url)?;
+    if clean.is_empty() {
+        return Err("webhook URL is required".to_string());
+    }
+    let mode_label = match mode {
+        DedupeMode::Exact => "exact",
+        DedupeMode::Image => "image",
+        DedupeMode::Video => "video",
+        DedupeMode::Archive => "archive",
+    };
+    let msg = format!(
+        "SynDirStat scheduled {mode_label} dedupe digest for {root_path}: {groups_count} duplicate group(s), {} physical reclaimable (bloat: {}).",
+        format_bytes(physical_reclaimable_bytes.min(i64::MAX as u64) as i64),
+        format_bytes(bloat_total_bytes.min(i64::MAX as u64) as i64),
+    );
+    let payload = DedupeDigestPayload {
+        event: "scheduled_dedupe_digest".to_string(),
+        app: "SynDirStat".to_string(),
+        root_path: root_path.to_string(),
+        mode,
+        groups_count,
+        physical_reclaimable_bytes,
+        bloat_total_bytes,
+        timestamp: now_rfc3339(),
+        text: msg.clone(),
+        content: msg,
+    };
+    post_serializable_with_local_policy(&clean, &payload, allow_local).await
+}
+
 fn tls_client_config() -> Result<Arc<ClientConfig>, String> {
     static TLS_CFG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
     TLS_CFG
@@ -302,6 +358,14 @@ fn tls_client_config() -> Result<Arc<ClientConfig>, String> {
 pub async fn post_json_with_local_policy(
     target_url: &str,
     payload: &AlertPayload,
+    allow_local_webhooks: bool,
+) -> Result<(), String> {
+    post_serializable_with_local_policy(target_url, payload, allow_local_webhooks).await
+}
+
+async fn post_serializable_with_local_policy<T: Serialize + ?Sized>(
+    target_url: &str,
+    payload: &T,
     allow_local_webhooks: bool,
 ) -> Result<(), String> {
     let parsed = parse_http_url(target_url.trim())?;
@@ -597,6 +661,85 @@ mod tests {
             send_test_with_local_policy(&url, true).await.unwrap();
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn dedupe_digest_enforces_ssrf_and_posts_expected_payload() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/digest");
+
+        let blocked = send_dedupe_digest_with_local_policy(
+            &url,
+            "/volume1/media",
+            DedupeMode::Image,
+            3,
+            1024 * 1024,
+            4096,
+            false,
+        )
+        .await;
+        assert!(blocked.unwrap_err().contains("blocked"));
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 1024];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&req_buf[..end]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && req_buf.len() >= end + content_len
+                {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&req_buf[end..end + content_len]).unwrap();
+                    assert_eq!(body["event"], "scheduled_dedupe_digest");
+                    assert_eq!(body["app"], "SynDirStat");
+                    assert_eq!(body["root_path"], "/volume1/media");
+                    assert_eq!(body["mode"], "image");
+                    assert_eq!(body["groups_count"], 3);
+                    assert_eq!(body["physical_reclaimable_bytes"], 1024 * 1024);
+                    assert_eq!(body["bloat_total_bytes"], 4096);
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        send_dedupe_digest_with_local_policy(
+            &url,
+            "/volume1/media",
+            DedupeMode::Image,
+            3,
+            1024 * 1024,
+            4096,
+            true,
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
     }
 
     #[test]

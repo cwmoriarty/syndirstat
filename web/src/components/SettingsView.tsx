@@ -27,6 +27,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Path exclusions
   const [newPattern, setNewPattern] = useState('');
   const excludes = settings.exclude_patterns || [];
+  const staleAccessDays = settings.stale_access_days ?? 365;
 
   // Threshold alerts
   const [webhookUrl, setWebhookUrl] = useState(settings.alerts?.webhook_url || '');
@@ -205,6 +206,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <span className="toggle-thumb" />
               </button>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <label htmlFor="scan-dsm-internals-checkbox" className="setting-title">
+                  Include DSM system folders
+                </label>
+                <div className="setting-desc">
+                  Measure @eaDir, @docker, and #recycle for Bloat Radar
+                </div>
+              </div>
+              <input
+                id="scan-dsm-internals-checkbox"
+                type="checkbox"
+                className="dsm-checkbox"
+                aria-label="Include DSM system folders"
+                checked={settings.scan_dsm_internals ?? true}
+                onChange={(e) => onUpdateSettings({ scan_dsm_internals: e.target.checked })}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <label htmlFor="stale-access-days-select" className="setting-title">
+                  Stale file age
+                </label>
+                <div className="setting-desc">Mark untouched files as stale in Bloat Radar</div>
+              </div>
+              <select
+                id="stale-access-days-select"
+                className="dsm-select"
+                aria-label="Stale file age"
+                value={staleAccessDays}
+                onChange={(e) => onUpdateSettings({ stale_access_days: Number(e.target.value) })}
+              >
+                {![90, 180, 365, 730].includes(staleAccessDays) && (
+                  <option value={staleAccessDays}>{staleAccessDays} days</option>
+                )}
+                <option value={90}>90 days</option>
+                <option value={180}>180 days</option>
+                <option value={365}>365 days</option>
+                <option value={730}>730 days</option>
+              </select>
             </div>
 
             <div className="setting-row">

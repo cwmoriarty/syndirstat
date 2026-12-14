@@ -9,7 +9,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { DuplicateGroup, DuplicateItem } from '../types';
-import { formatBytes, getMediaVideoUrl } from '../api/client';
+import { formatBytes, getMediaVideoStoryboardUrl, getMediaVideoUrl } from '../api/client';
 
 interface DualVideoReviewerProps {
   group: DuplicateGroup | null;
@@ -110,6 +110,65 @@ function VideoMetaBar({
         <span>{formatBitrate(item)}</span>
         <span>·</span>
         <span>{formatBytes(item.size)}</span>
+      </div>
+    </div>
+  );
+}
+
+function VideoStoryboardFilmstrip({
+  path,
+  label,
+  durationSecs,
+  disabled,
+  onSeekFrame,
+}: {
+  path: string;
+  label: string;
+  durationSecs: number;
+  disabled?: boolean;
+  onSeekFrame: (frameIndex: number) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [path]);
+
+  if (failed) return null;
+
+  return (
+    <div className="video-storyboard-wrap">
+      <img
+        src={getMediaVideoStoryboardUrl(path, 5)}
+        alt={`5-frame storyboard for ${label}`}
+        className="video-storyboard-img"
+        loading="lazy"
+        decoding="async"
+        onError={() => setFailed(true)}
+      />
+      <div
+        className="video-storyboard-overlay"
+        role="group"
+        aria-label={`${label} storyboard seek frames`}
+      >
+        {[0, 1, 2, 3, 4].map((idx) => {
+          const pct = (idx * 2 + 1) * 10;
+          const frameTime = durationSecs > 0 ? (durationSecs * (idx + 0.5)) / 5 : undefined;
+          const timeLabel = frameTime !== undefined ? ` (${formatMmSs(frameTime)})` : '';
+          return (
+            <button
+              key={idx}
+              type="button"
+              className="video-storyboard-seg"
+              disabled={disabled || durationSecs <= 0}
+              onClick={() => onSeekFrame(idx)}
+              aria-label={`Seek ${label} to ${pct}%${timeLabel}`}
+              title={`Seek to ${pct}%${timeLabel}`}
+            >
+              <span className="video-storyboard-pct tabular">{pct}%</span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -348,6 +407,49 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     seekBothToRelative(0);
   };
 
+  const handleStoryboardSeek = useCallback(
+    (side: 'left' | 'right', frameIdx: number) => {
+      const left = leftVideoRef.current;
+      const right = rightVideoRef.current;
+      const clickedDur = side === 'left' ? leftDuration : rightDuration;
+      const partnerDur = side === 'left' ? rightDuration : leftDuration;
+      const clickedOffset = side === 'left' ? leftBaseOffset : rightBaseOffset;
+      const partnerOffset = side === 'left' ? rightBaseOffset : leftBaseOffset;
+      const clickedEl = side === 'left' ? left : right;
+      const partnerEl = side === 'left' ? right : left;
+      const clickedErr = side === 'left' ? leftError : rightError;
+      const partnerErr = side === 'left' ? rightError : leftError;
+
+      if (clickedDur <= 0) return;
+
+      const t = (clickedDur * (frameIdx + 0.5)) / 5;
+      if (clickedEl && !clickedErr) {
+        clickedEl.currentTime = t;
+      }
+
+      const rawPartner = t - clickedOffset + partnerOffset;
+      const partnerMax =
+        partnerDur > 0 ? Math.max(partnerOffset, partnerDur) : Math.max(partnerOffset, rawPartner);
+      const partnerTarget = Math.min(partnerMax, Math.max(partnerOffset, rawPartner));
+      if (partnerEl && !partnerErr) {
+        partnerEl.currentTime = partnerTarget;
+      }
+
+      const nextLeftTime = side === 'left' ? t : partnerTarget;
+      const rel = Math.max(0, nextLeftTime - leftBaseOffset);
+      setScrubberTime(sharedDuration > 0 ? Math.min(rel, sharedDuration) : rel);
+    },
+    [
+      leftDuration,
+      rightDuration,
+      leftBaseOffset,
+      rightBaseOffset,
+      leftError,
+      rightError,
+      sharedDuration,
+    ],
+  );
+
   const handleDialogClose = () => {
     cleanupStreams();
     if (dialogRef.current) {
@@ -463,6 +565,13 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
                   )}
                 </button>
               </div>
+              <VideoStoryboardFilmstrip
+                path={keeper.path}
+                label="keeper video"
+                durationSecs={leftDuration}
+                disabled={leftError && rightError}
+                onSeekFrame={(idx) => handleStoryboardSeek('left', idx)}
+              />
               <VideoMetaBar
                 item={keeper}
                 roleLabel="Keeper"
@@ -510,6 +619,13 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
                   )}
                 </button>
               </div>
+              <VideoStoryboardFilmstrip
+                path={rightItem.path}
+                label="duplicate video"
+                durationSecs={rightDuration}
+                disabled={leftError && rightError}
+                onSeekFrame={(idx) => handleStoryboardSeek('right', idx)}
+              />
               <VideoMetaBar
                 item={rightItem}
                 roleLabel="Duplicate"
