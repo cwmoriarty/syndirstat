@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +10,16 @@ use syndirstat_core::models::ScanSchedule;
 use syndirstat_core::scanner::Scanner;
 use tokio::sync::watch;
 
-pub type RunScanFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
-pub type RunScanFn = Arc<dyn Fn(PathBuf) -> RunScanFuture + Send + Sync>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduledRunOutcome {
+    pub dedupe_groups: Option<u64>,
+    pub dedupe_reclaimable_bytes: Option<u64>,
+    pub dedupe_at: Option<String>,
+    pub dedupe_note: String,
+}
+
+pub type RunScanFuture = Pin<Box<dyn Future<Output = Result<ScheduledRunOutcome, String>> + Send>>;
+pub type RunScanFn = Arc<dyn Fn(ScanSchedule) -> RunScanFuture + Send + Sync>;
 
 pub struct Scheduler {
     db: Arc<Database>,
@@ -138,7 +145,7 @@ impl Scheduler {
             let _ = tokio::task::spawn_blocking(move || db.save_schedule(&mut running_sched)).await;
         }
 
-        let scan_res = (self.run_scan)(PathBuf::from(&sched.path)).await;
+        let scan_res = (self.run_scan)(sched.clone()).await;
         let finished = Local::now();
 
         let db = Arc::clone(&self.db);
@@ -155,9 +162,19 @@ impl Scheduler {
                 None
             };
             match scan_res {
-                Ok(()) => {
+                Ok(outcome) => {
                     current.last_status = "ok".to_string();
                     current.last_error.clear();
+                    if outcome.dedupe_groups.is_some() {
+                        current.last_dedupe_groups = outcome.dedupe_groups;
+                    }
+                    if outcome.dedupe_reclaimable_bytes.is_some() {
+                        current.last_dedupe_reclaimable_bytes = outcome.dedupe_reclaimable_bytes;
+                    }
+                    if outcome.dedupe_at.is_some() {
+                        current.last_dedupe_at = outcome.dedupe_at;
+                    }
+                    current.last_dedupe_note = outcome.dedupe_note;
                     eprintln!(
                         "[Scheduler] Scheduled scan for {} completed (started {})",
                         path_for_log,

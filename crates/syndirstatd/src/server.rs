@@ -28,7 +28,7 @@ use syndirstat_core::image_dedupe::find_image_duplicates;
 use syndirstat_core::models::{
     AppSettings, ArchiveDedupeParams, DedupeGroupKind, DedupeMode, DedupeProgress, DuplicateReport,
     ExactDedupeParams, HashAlgo, ImageDedupeParams, ScanOptions, ScanSchedule, ScanSnapshot,
-    SnapshotSummary, VideoDedupeParams, now_unix_secs, unix_to_rfc3339,
+    SnapshotSummary, VideoDedupeParams, now_rfc3339, now_unix_secs, unix_to_rfc3339,
 };
 use syndirstat_core::platform::{PlatformOps, PoolInfo, RealPlatform};
 use syndirstat_core::remediate::{
@@ -46,7 +46,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::alerts;
 use crate::auth::{AuthManager, MIN_PASSWORD_LEN, client_ip_from_request};
 use crate::media;
-use crate::scheduler::{Scheduler, compute_next_run};
+use crate::scheduler::{ScheduledRunOutcome, Scheduler, compute_next_run};
 use crate::watcher::FsWatcher;
 
 mod embedded_web {
@@ -68,11 +68,11 @@ pub struct AppState {
     pub image_decode_semaphore: Arc<Semaphore>,
     pub allow_local_webhooks: bool,
     pub version: String,
-    pub dedupe_active: AtomicBool,
+    pub dedupe_active: Arc<AtomicBool>,
     pub dedupe_cancel: Arc<AtomicBool>,
-    pub dedupe_progress: Mutex<DedupeProgress>,
+    pub dedupe_progress: Arc<Mutex<DedupeProgress>>,
     pub dedupe_tx: broadcast::Sender<DedupeProgress>,
-    pub latest_dedupe: Mutex<Option<DuplicateReport>>,
+    pub latest_dedupe: Arc<Mutex<Option<DuplicateReport>>>,
 }
 
 fn parse_env_scan_roots() -> Vec<PathBuf> {
@@ -130,32 +130,67 @@ impl AppState {
         let active_root_for_sched = Arc::clone(&active_scan_root);
         let allowed_media_roots = Arc::new(RwLock::new(media::AllowedMediaRootsCache::default()));
         let media_roots_for_sched = Arc::clone(&allowed_media_roots);
+        let dedupe_active = Arc::new(AtomicBool::new(false));
+        let dedupe_cancel = Arc::new(AtomicBool::new(false));
+        let dedupe_progress = Arc::new(Mutex::new(DedupeProgress::default()));
+        let (dedupe_tx, _) = broadcast::channel(64);
+        let latest_dedupe = Arc::new(Mutex::new(None));
+
+        let da_for_sched = Arc::clone(&dedupe_active);
+        let dc_for_sched = Arc::clone(&dedupe_cancel);
+        let dp_for_sched = Arc::clone(&dedupe_progress);
+        let dtx_for_sched = dedupe_tx.clone();
+        let ld_for_sched = Arc::clone(&latest_dedupe);
+
         let scheduler = Scheduler::new(
             Arc::clone(&db),
             Arc::clone(&scanner),
-            Arc::new(move |target_path| {
+            Arc::new(move |sched| {
                 let db_c = Arc::clone(&db_for_sched);
                 let sc_c = Arc::clone(&scanner_for_sched);
                 let wt_c = watcher_for_sched.clone();
                 let ar_c = Arc::clone(&active_root_for_sched);
                 let mr_c = Arc::clone(&media_roots_for_sched);
+                let da_c = Arc::clone(&da_for_sched);
+                let dc_c = Arc::clone(&dc_for_sched);
+                let dp_c = Arc::clone(&dp_for_sched);
+                let dtx_c = dtx_for_sched.clone();
+                let ld_c = Arc::clone(&ld_for_sched);
                 Box::pin(async move {
-                    execute_scan_task(
-                        db_c,
+                    let snapshot = execute_scan_task(
+                        Arc::clone(&db_c),
                         sc_c,
                         wt_c,
                         ar_c,
-                        mr_c,
-                        target_path,
+                        Arc::clone(&mr_c),
+                        PathBuf::from(&sched.path),
                         None,
                         true,
                         allow_local_webhooks,
                     )
-                    .await
+                    .await?;
+                    if let Some(mode) = sched.auto_dedupe_mode {
+                        let outcome = run_scheduled_dedupe(
+                            db_c,
+                            mr_c,
+                            da_c,
+                            dc_c,
+                            dp_c,
+                            dtx_c,
+                            ld_c,
+                            snapshot,
+                            mode,
+                            sched.dedupe_alert_gb,
+                            allow_local_webhooks,
+                        )
+                        .await;
+                        Ok(outcome)
+                    } else {
+                        Ok(ScheduledRunOutcome::default())
+                    }
                 })
             }),
         );
-        let (dedupe_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             db,
             scanner,
@@ -169,11 +204,11 @@ impl AppState {
             image_decode_semaphore: Arc::new(Semaphore::new(2)),
             allow_local_webhooks,
             version: version.into(),
-            dedupe_active: AtomicBool::new(false),
-            dedupe_cancel: Arc::new(AtomicBool::new(false)),
-            dedupe_progress: Mutex::new(DedupeProgress::default()),
+            dedupe_active,
+            dedupe_cancel,
+            dedupe_progress,
             dedupe_tx,
-            latest_dedupe: Mutex::new(None),
+            latest_dedupe,
         })
     }
 
@@ -660,7 +695,7 @@ async fn execute_scan_task(
     opts_override: Option<ScanOptions>,
     scheduled: bool,
     allow_local_webhooks: bool,
-) -> Result<(), String> {
+) -> Result<ScanSnapshot, String> {
     struct ActiveRootGuard {
         active_scan_root: Arc<Mutex<Option<PathBuf>>>,
         allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
@@ -743,10 +778,11 @@ async fn execute_scan_task(
                 w.watch_path(Path::new(&snapshot.root_path));
             }
             if scheduled && !alert_cfg.webhook_url.trim().is_empty() {
+                let alert_snapshot = snapshot.clone();
                 tokio::spawn(async move {
                     match alerts::evaluate_and_send_with_local_policy(
                         &alert_cfg,
-                        &snapshot,
+                        &alert_snapshot,
                         prev_snap.as_ref(),
                         allow_local_webhooks,
                     )
@@ -755,20 +791,20 @@ async fn execute_scan_task(
                         Ok(true) => {
                             eprintln!(
                                 "[Alerts] Threshold alert delivered for {}",
-                                snapshot.root_path
+                                alert_snapshot.root_path
                             );
                         }
                         Ok(false) => {}
                         Err(err) => {
                             eprintln!(
                                 "[Alerts] Webhook delivery failed for {}: {err}",
-                                snapshot.root_path
+                                alert_snapshot.root_path
                             );
                         }
                     }
                 });
             }
-            Ok(())
+            Ok(snapshot)
         }
         Err(ScanError::Cancelled) => Err("Scan cancelled".to_string()),
         Err(e) => Err(e.to_string()),
@@ -1057,33 +1093,103 @@ fn not_modified_response(id: &str, max_children: usize) -> Response {
     resp
 }
 
-async fn write_snapshot_response(snap: ScanSnapshot, max_children: usize) -> Response {
-    let id = snap.id.clone();
-    let encoded = tokio::task::spawn_blocking(move || {
-        let mut buf = Vec::with_capacity(64 * 1024);
-        write_snapshot_json(&mut buf, &snap, max_children, false).map(|()| buf)
-    })
-    .await;
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 8;
 
-    let bytes = match encoded {
-        Ok(Ok(b)) => b,
-        Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+struct BlockingChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    buf: Vec<u8>,
+}
 
-    let mut resp = (StatusCode::OK, bytes).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    if !id.is_empty()
-        && let Ok(val) = HeaderValue::from_str(&snapshot_etag(&id, max_children))
-    {
-        resp.headers_mut().insert(header::ETAG, val);
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+impl BlockingChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(STREAM_CHUNK_SIZE),
+        }
+    }
+
+    fn send_chunk(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(STREAM_CHUNK_SIZE));
+        self.tx
+            .blocking_send(Ok(Bytes::from(chunk)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"))
+    }
+}
+
+impl std::io::Write for BlockingChannelWriter {
+    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            let space = STREAM_CHUNK_SIZE.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.send_chunk()?;
+                continue;
+            }
+            let take = src.len().min(space);
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() >= STREAM_CHUNK_SIZE {
+                self.send_chunk()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send_chunk()
+    }
+}
+
+fn stream_blocking_writer<F>(
+    content_type: &'static str,
+    extra_headers: Vec<(header::HeaderName, HeaderValue)>,
+    writer_fn: F,
+) -> Response
+where
+    F: FnOnce(&mut BlockingChannelWriter) -> std::io::Result<()> + Send + 'static,
+{
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
+    tokio::task::spawn_blocking(move || {
+        let mut writer = BlockingChannelWriter::new(tx.clone());
+        let res = writer_fn(&mut writer).and_then(|()| writer.flush());
+        if let Err(err) = res
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            let _ = tx.blocking_send(Err(err));
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    for (name, value) in extra_headers {
+        resp.headers_mut().insert(name, value);
     }
     resp
+}
+
+fn write_snapshot_response(snap: ScanSnapshot, max_children: usize) -> Response {
+    let mut extra_headers = Vec::new();
+    if !snap.id.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&snapshot_etag(&snap.id, max_children))
+    {
+        extra_headers.push((header::ETAG, val));
+        extra_headers.push((header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
+    }
+    stream_blocking_writer(
+        "application/json; charset=utf-8",
+        extra_headers,
+        move |writer| write_snapshot_json(writer, &snap, max_children, false),
+    )
 }
 
 async fn load_latest_snapshot(state: &AppState) -> Option<ScanSnapshot> {
@@ -1126,7 +1232,7 @@ async fn handle_scan_latest(
         if matches_etag(&headers, &snap.id, max_children) {
             return not_modified_response(&snap.id, max_children);
         }
-        return write_snapshot_response(snap, max_children).await;
+        return write_snapshot_response(snap, max_children);
     }
 
     let db = Arc::clone(&state.db);
@@ -1157,7 +1263,7 @@ async fn handle_scan_latest(
         return api_error(StatusCode::NOT_FOUND, "No scan result available yet");
     };
     state.scanner.cache_latest_result(snap.clone());
-    write_snapshot_response(snap, max_children).await
+    write_snapshot_response(snap, max_children)
 }
 
 #[derive(Default, Deserialize)]
@@ -1198,13 +1304,13 @@ async fn handle_history_item_get(
     }
 
     if let Some(snap) = state.scanner.latest_result().filter(|s| s.id == id) {
-        return write_snapshot_response(snap, max_children).await;
+        return write_snapshot_response(snap, max_children);
     }
 
     let db = Arc::clone(&state.db);
     let id_clone = id.clone();
     match tokio::task::spawn_blocking(move || db.get_snapshot(&id_clone)).await {
-        Ok(Ok(snap)) => write_snapshot_response(snap, max_children).await,
+        Ok(Ok(snap)) => write_snapshot_response(snap, max_children),
         Ok(Err(DbError::NotFound(msg))) => api_error(StatusCode::NOT_FOUND, msg),
         Ok(Err(e)) => api_error(StatusCode::NOT_FOUND, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1326,6 +1432,35 @@ async fn handle_schedules_update(
     save_schedule_inner(state, Some(id), body).await
 }
 
+fn default_schedule_frequency() -> String {
+    "daily".to_string()
+}
+
+fn default_schedule_hour() -> i32 {
+    3
+}
+
+#[derive(Deserialize)]
+struct SaveScheduleRequest {
+    #[serde(default)]
+    id: String,
+    path: String,
+    #[serde(default = "default_schedule_frequency")]
+    frequency: String,
+    #[serde(default = "default_schedule_hour")]
+    hour: i32,
+    #[serde(default)]
+    minute: i32,
+    #[serde(default)]
+    weekday: i32,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    auto_dedupe_mode: Option<DedupeMode>,
+    #[serde(default)]
+    dedupe_alert_gb: Option<f64>,
+}
+
 async fn save_schedule_inner(
     state: Arc<AppState>,
     path_id: Option<String>,
@@ -1334,16 +1469,23 @@ async fn save_schedule_inner(
     if body.len() > MAX_BODY_LIMIT {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
     }
-    let Ok(mut sched) = serde_json::from_slice::<ScanSchedule>(&body) else {
+    let Ok(req) = serde_json::from_slice::<SaveScheduleRequest>(&body) else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid schedule payload");
     };
-    if let Some(id) = path_id
-        && !id.is_empty()
-    {
-        sched.id = id;
-    }
+    let alert_gb = match req.dedupe_alert_gb {
+        Some(v) if !v.is_finite() => {
+            return api_error(StatusCode::BAD_REQUEST, "dedupe_alert_gb must be finite");
+        }
+        Some(v) => v.max(0.0),
+        None => 0.0,
+    };
 
-    let trimmed = sched.path.trim();
+    let sched_id = match path_id {
+        Some(id) if !id.is_empty() => id,
+        _ => req.id,
+    };
+
+    let trimmed = req.path.trim();
     if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
         return api_error(StatusCode::BAD_REQUEST, "Schedule path must be absolute");
     }
@@ -1362,19 +1504,40 @@ async fn save_schedule_inner(
             );
         }
     }
-    sched.path = clean.to_string_lossy().into_owned();
-    if !matches!(sched.frequency.as_str(), "hourly" | "daily" | "weekly") {
-        sched.frequency = "daily".to_string();
-    }
-    if !(0..=23).contains(&sched.hour) {
-        sched.hour = 3;
-    }
-    if !(0..=59).contains(&sched.minute) {
-        sched.minute = 0;
-    }
-    if !(0..=6).contains(&sched.weekday) {
-        sched.weekday = 0;
-    }
+
+    let frequency = if matches!(req.frequency.as_str(), "hourly" | "daily" | "weekly") {
+        req.frequency
+    } else {
+        "daily".to_string()
+    };
+    let hour = if (0..=23).contains(&req.hour) {
+        req.hour
+    } else {
+        3
+    };
+    let minute = if (0..=59).contains(&req.minute) {
+        req.minute
+    } else {
+        0
+    };
+    let weekday = if (0..=6).contains(&req.weekday) {
+        req.weekday
+    } else {
+        0
+    };
+
+    let mut sched = ScanSchedule {
+        id: sched_id,
+        path: clean.to_string_lossy().into_owned(),
+        frequency,
+        hour,
+        minute,
+        weekday,
+        enabled: req.enabled,
+        auto_dedupe_mode: req.auto_dedupe_mode,
+        dedupe_alert_gb: alert_gb,
+        ..Default::default()
+    };
     sched.next_run_at = if sched.enabled {
         Some(compute_next_run(&sched, Local::now()).to_rfc3339())
     } else {
@@ -1383,6 +1546,18 @@ async fn save_schedule_inner(
 
     let db = Arc::clone(&state.db);
     match tokio::task::spawn_blocking(move || {
+        if !sched.id.is_empty()
+            && let Ok(existing) = db.get_schedule(&sched.id)
+        {
+            sched.created_at = existing.created_at;
+            sched.last_run_at = existing.last_run_at;
+            sched.last_status = existing.last_status;
+            sched.last_error = existing.last_error;
+            sched.last_dedupe_groups = existing.last_dedupe_groups;
+            sched.last_dedupe_reclaimable_bytes = existing.last_dedupe_reclaimable_bytes;
+            sched.last_dedupe_at = existing.last_dedupe_at;
+            sched.last_dedupe_note = existing.last_dedupe_note;
+        }
         db.save_schedule(&mut sched)?;
         Ok::<ScanSchedule, DbError>(sched)
     })
@@ -1579,43 +1754,24 @@ async fn handle_export(
     let filename = format!("syndirstat_{base_name}_{}", now_unix_secs());
 
     if format == "csv" {
-        let csv_bytes = tokio::task::spawn_blocking(move || build_csv_export(&snapshot))
-            .await
-            .unwrap_or_default();
-        let mut resp = (StatusCode::OK, csv_bytes).into_response();
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/csv; charset=utf-8"),
-        );
+        let mut extra_headers = Vec::new();
         if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}.csv\"")) {
-            resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+            extra_headers.push((header::CONTENT_DISPOSITION, cd));
         }
-        return resp;
+        return stream_blocking_writer("text/csv; charset=utf-8", extra_headers, move |writer| {
+            write_csv_export(writer, &snapshot)
+        });
     }
 
-    let json_bytes = tokio::task::spawn_blocking(move || {
-        let mut buf = Vec::with_capacity(64 * 1024);
-        write_snapshot_json(&mut buf, &snapshot, 0, true).map(|()| buf)
-    })
-    .await;
-
-    match json_bytes {
-        Ok(Ok(bytes)) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            if let Ok(cd) =
-                HeaderValue::from_str(&format!("attachment; filename=\"{filename}.json\""))
-            {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
-            }
-            resp
-        }
-        Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let mut extra_headers = Vec::new();
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}.json\"")) {
+        extra_headers.push((header::CONTENT_DISPOSITION, cd));
     }
+    stream_blocking_writer(
+        "application/json; charset=utf-8",
+        extra_headers,
+        move |writer| write_snapshot_json(writer, &snapshot, 0, true),
+    )
 }
 
 fn sanitize_filename_component(s: &str) -> String {
@@ -1633,11 +1789,10 @@ fn sanitize_filename_component(s: &str) -> String {
     out
 }
 
-fn build_csv_export(snap: &ScanSnapshot) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 * 1024);
-    out.extend_from_slice(b"Path,Name,Type,Size_Bytes,Allocated_Bytes,Files,Folders,Modified\n");
+fn write_csv_export<W: std::io::Write>(out: &mut W, snap: &ScanSnapshot) -> std::io::Result<()> {
+    out.write_all(b"Path,Name,Type,Size_Bytes,Allocated_Bytes,Files,Folders,Modified\n")?;
     if snap.tree.is_empty() {
-        return out;
+        return Ok(());
     }
 
     let mut stack = vec![(snap.tree.root_id(), snap.root_path.clone())];
@@ -1652,20 +1807,18 @@ fn build_csv_export(snap: &ScanSnapshot) -> Vec<u8> {
         let counts = snap.tree.dir_counts(id);
         let modified = unix_to_rfc3339(node.mtime);
 
-        write_csv_field(&mut out, &path);
-        out.push(b',');
-        write_csv_field(&mut out, &name);
-        out.push(b',');
-        write_csv_field(&mut out, &node_type);
-        out.extend_from_slice(
-            format!(
-                ",{},{},{},{},",
-                node.size, node.allocated, counts.files, counts.dirs
-            )
-            .as_bytes(),
-        );
-        write_csv_field(&mut out, &modified);
-        out.push(b'\n');
+        write_csv_field(out, &path)?;
+        out.write_all(b",")?;
+        write_csv_field(out, &name)?;
+        out.write_all(b",")?;
+        write_csv_field(out, &node_type)?;
+        write!(
+            out,
+            ",{},{},{},{},",
+            node.size, node.allocated, counts.files, counts.dirs
+        )?;
+        write_csv_field(out, &modified)?;
+        out.write_all(b"\n")?;
 
         let children = snap.tree.children(id);
         for &cid in children.iter().rev() {
@@ -1680,30 +1833,31 @@ fn build_csv_export(snap: &ScanSnapshot) -> Vec<u8> {
             stack.push((cid, child_path));
         }
     }
-    out
+    Ok(())
 }
 
-fn write_csv_field(out: &mut Vec<u8>, field: &str) {
+fn write_csv_field<W: std::io::Write>(out: &mut W, field: &str) -> std::io::Result<()> {
     let needs_formula_prefix = field
         .as_bytes()
         .first()
         .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
     if needs_formula_prefix || field.contains([',', '"', '\n', '\r']) {
-        out.push(b'"');
+        out.write_all(b"\"")?;
         if needs_formula_prefix {
-            out.push(b'\'');
+            out.write_all(b"'")?;
         }
         for b in field.bytes() {
             if b == b'"' {
-                out.extend_from_slice(b"\"\"");
+                out.write_all(b"\"\"")?;
             } else {
-                out.push(b);
+                out.write_all(&[b])?;
             }
         }
-        out.push(b'"');
+        out.write_all(b"\"")?;
     } else {
-        out.extend_from_slice(field.as_bytes());
+        out.write_all(field.as_bytes())?;
     }
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -1829,143 +1983,187 @@ async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> R
         );
     }
 
-    struct DedupeActiveGuard(Arc<AppState>);
-    impl Drop for DedupeActiveGuard {
-        fn drop(&mut self) {
-            self.0.dedupe_active.store(false, Ordering::Release);
-        }
-    }
-    let _active_guard = DedupeActiveGuard(Arc::clone(&state));
+    let _active_guard = DedupeActiveGuard(Arc::clone(&state.dedupe_active));
     state.dedupe_cancel.store(false, Ordering::Release);
 
     let policy = req.keep_policy.clone().unwrap_or_default();
-    let mode = req.mode;
+    let tier_params = build_manual_dedupe_params(req);
 
-    let state_for_task = Arc::clone(&state);
-    let cancel = Arc::clone(&state.dedupe_cancel);
-    let db = Arc::clone(&state.db);
+    let res = run_dedupe_task(
+        Arc::clone(&state.db),
+        Arc::clone(&state.dedupe_cancel),
+        Arc::clone(&state.dedupe_progress),
+        state.dedupe_tx.clone(),
+        Arc::clone(&state.latest_dedupe),
+        Arc::clone(&state.allowed_media_roots),
+        snap,
+        tier_params,
+        policy,
+    )
+    .await;
 
+    match res {
+        Ok(report) => axum::Json(report).into_response(),
+        Err((status, err)) => api_error(status, err),
+    }
+}
+
+struct DedupeActiveGuard(Arc<AtomicBool>);
+impl Drop for DedupeActiveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+enum DedupeTierParams {
+    Exact(ExactDedupeParams),
+    Image(ImageDedupeParams),
+    Video(VideoDedupeParams),
+    Archive(ArchiveDedupeParams),
+}
+
+fn build_manual_dedupe_params(req: DuplicatesRequest) -> DedupeTierParams {
+    match req.mode {
+        DedupeMode::Exact => {
+            let defaults = ExactDedupeParams::default();
+            DedupeTierParams::Exact(ExactDedupeParams {
+                scope_path: req.scope_path,
+                min_size: req.min_size.unwrap_or(defaults.min_size),
+                hash_algo: req.hash_algo.unwrap_or(defaults.hash_algo),
+                ignore_eadir: req.ignore_eadir.unwrap_or(defaults.ignore_eadir),
+                include_recycle: req.include_recycle.unwrap_or(defaults.include_recycle),
+                detect_shared_extents: req
+                    .detect_shared_extents
+                    .unwrap_or(defaults.detect_shared_extents),
+                xattr_cache: req.xattr_cache.unwrap_or(defaults.xattr_cache),
+            })
+        }
+        DedupeMode::Image => {
+            let had_sub = req.image_params.is_some();
+            let mut params = req.image_params.unwrap_or_default();
+            if params.scope_path.is_none() {
+                params.scope_path = req.scope_path;
+            }
+            if !had_sub {
+                if let Some(ms) = req.min_size {
+                    params.min_size = ms;
+                }
+                if let Some(ig) = req.ignore_eadir {
+                    params.ignore_eadir = ig;
+                }
+                if let Some(ir) = req.include_recycle {
+                    params.include_recycle = ir;
+                }
+            } else if params.min_size == 0
+                && let Some(ms) = req.min_size
+            {
+                params.min_size = ms;
+            }
+            DedupeTierParams::Image(params)
+        }
+        DedupeMode::Video => {
+            let had_sub = req.video_params.is_some();
+            let mut params = req.video_params.unwrap_or_default();
+            if params.scope_path.is_none() {
+                params.scope_path = req.scope_path;
+            }
+            if !had_sub {
+                if let Some(ms) = req.min_size {
+                    params.min_size = ms;
+                }
+                if let Some(ig) = req.ignore_eadir {
+                    params.ignore_eadir = ig;
+                }
+                if let Some(ir) = req.include_recycle {
+                    params.include_recycle = ir;
+                }
+            } else if params.min_size == 0
+                && let Some(ms) = req.min_size
+            {
+                params.min_size = ms;
+            }
+            DedupeTierParams::Video(params)
+        }
+        DedupeMode::Archive => {
+            let had_sub = req.archive_params.is_some();
+            let mut params = req.archive_params.unwrap_or_default();
+            if params.scope_path.is_none() {
+                params.scope_path = req.scope_path;
+            }
+            if !had_sub {
+                if let Some(ms) = req.min_size {
+                    params.min_size = ms;
+                }
+                if let Some(ig) = req.ignore_eadir {
+                    params.ignore_eadir = ig;
+                }
+                if let Some(ir) = req.include_recycle {
+                    params.include_recycle = ir;
+                }
+            } else if params.min_size == ArchiveDedupeParams::default().min_size
+                && let Some(ms) = req.min_size
+            {
+                params.min_size = ms;
+            }
+            DedupeTierParams::Archive(params)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dedupe_task(
+    db: Arc<Database>,
+    cancel: Arc<AtomicBool>,
+    dedupe_progress: Arc<Mutex<DedupeProgress>>,
+    dedupe_tx: broadcast::Sender<DedupeProgress>,
+    latest_dedupe: Arc<Mutex<Option<DuplicateReport>>>,
+    allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
+    snap: ScanSnapshot,
+    tier_params: DedupeTierParams,
+    policy: KeepPolicy,
+) -> Result<DuplicateReport, (StatusCode, String)> {
+    let progress_for_task = Arc::clone(&dedupe_progress);
+    let tx_for_task = dedupe_tx.clone();
     let res = tokio::task::spawn_blocking(move || {
         let on_progress = |prog: DedupeProgress| {
-            *state_for_task
-                .dedupe_progress
+            *progress_for_task
                 .lock()
                 .expect("dedupe progress lock poisoned") = prog.clone();
-            let _ = state_for_task.dedupe_tx.send(prog);
+            let _ = tx_for_task.send(prog);
         };
-        let mut report = match mode {
-            DedupeMode::Exact => {
-                let defaults = ExactDedupeParams::default();
-                let params = ExactDedupeParams {
-                    scope_path: req.scope_path,
-                    min_size: req.min_size.unwrap_or(defaults.min_size),
-                    hash_algo: req.hash_algo.unwrap_or(defaults.hash_algo),
-                    ignore_eadir: req.ignore_eadir.unwrap_or(defaults.ignore_eadir),
-                    include_recycle: req.include_recycle.unwrap_or(defaults.include_recycle),
-                    detect_shared_extents: req
-                        .detect_shared_extents
-                        .unwrap_or(defaults.detect_shared_extents),
-                    xattr_cache: req.xattr_cache.unwrap_or(defaults.xattr_cache),
-                };
-                find_exact_duplicates(
-                    &cancel,
-                    &snap,
-                    &params,
-                    Some(&db),
-                    &RealPlatform,
-                    on_progress,
-                )
-            }
-            DedupeMode::Image => {
-                let had_sub = req.image_params.is_some();
-                let mut params = req.image_params.unwrap_or_default();
-                if params.scope_path.is_none() {
-                    params.scope_path = req.scope_path;
-                }
-                if !had_sub {
-                    if let Some(ms) = req.min_size {
-                        params.min_size = ms;
-                    }
-                    if let Some(ig) = req.ignore_eadir {
-                        params.ignore_eadir = ig;
-                    }
-                    if let Some(ir) = req.include_recycle {
-                        params.include_recycle = ir;
-                    }
-                } else if params.min_size == 0
-                    && let Some(ms) = req.min_size
-                {
-                    params.min_size = ms;
-                }
-                find_image_duplicates(
-                    &cancel,
-                    &snap,
-                    &params,
-                    Some(&db),
-                    &RealPlatform,
-                    on_progress,
-                )
-            }
-            DedupeMode::Video => {
-                let had_sub = req.video_params.is_some();
-                let mut params = req.video_params.unwrap_or_default();
-                if params.scope_path.is_none() {
-                    params.scope_path = req.scope_path;
-                }
-                if !had_sub {
-                    if let Some(ms) = req.min_size {
-                        params.min_size = ms;
-                    }
-                    if let Some(ig) = req.ignore_eadir {
-                        params.ignore_eadir = ig;
-                    }
-                    if let Some(ir) = req.include_recycle {
-                        params.include_recycle = ir;
-                    }
-                } else if params.min_size == 0
-                    && let Some(ms) = req.min_size
-                {
-                    params.min_size = ms;
-                }
-                find_video_duplicates(
-                    &cancel,
-                    &snap,
-                    &params,
-                    Some(&db),
-                    &RealPlatform,
-                    on_progress,
-                )
-            }
-            DedupeMode::Archive => {
-                let had_sub = req.archive_params.is_some();
-                let mut params = req.archive_params.unwrap_or_default();
-                if params.scope_path.is_none() {
-                    params.scope_path = req.scope_path;
-                }
-                if !had_sub {
-                    if let Some(ms) = req.min_size {
-                        params.min_size = ms;
-                    }
-                    if let Some(ig) = req.ignore_eadir {
-                        params.ignore_eadir = ig;
-                    }
-                    if let Some(ir) = req.include_recycle {
-                        params.include_recycle = ir;
-                    }
-                } else if params.min_size == ArchiveDedupeParams::default().min_size
-                    && let Some(ms) = req.min_size
-                {
-                    params.min_size = ms;
-                }
-                find_archive_duplicates(
-                    &cancel,
-                    &snap,
-                    &params,
-                    Some(&db),
-                    &RealPlatform,
-                    on_progress,
-                )
-            }
+        let mut report = match tier_params {
+            DedupeTierParams::Exact(params) => find_exact_duplicates(
+                &cancel,
+                &snap,
+                &params,
+                Some(&db),
+                &RealPlatform,
+                on_progress,
+            ),
+            DedupeTierParams::Image(params) => find_image_duplicates(
+                &cancel,
+                &snap,
+                &params,
+                Some(&db),
+                &RealPlatform,
+                on_progress,
+            ),
+            DedupeTierParams::Video(params) => find_video_duplicates(
+                &cancel,
+                &snap,
+                &params,
+                Some(&db),
+                &RealPlatform,
+                on_progress,
+            ),
+            DedupeTierParams::Archive(params) => find_archive_duplicates(
+                &cancel,
+                &snap,
+                &params,
+                Some(&db),
+                &RealPlatform,
+                on_progress,
+            ),
         }?;
         apply_keep_policy(&mut report, &policy);
         Ok::<DuplicateReport, String>(report)
@@ -1981,23 +2179,132 @@ async fn handle_duplicates(State(state): State<Arc<AppState>>, body: Bytes) -> R
                 error: err.clone(),
                 ..Default::default()
             };
-            *state
-                .dedupe_progress
+            *dedupe_progress
                 .lock()
                 .expect("dedupe progress lock poisoned") = err_prog.clone();
-            let _ = state.dedupe_tx.send(err_prog);
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+            let _ = dedupe_tx.send(err_prog);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
         }
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
     };
 
-    *state
-        .latest_dedupe
-        .lock()
-        .expect("latest dedupe lock poisoned") = Some(report.clone());
-    media::invalidate_allowed_media_roots(&state);
+    *latest_dedupe.lock().expect("latest dedupe lock poisoned") = Some(report.clone());
+    media::invalidate_allowed_media_roots_cache(&allowed_media_roots);
+    Ok(report)
+}
 
-    axum::Json(report).into_response()
+#[allow(clippy::too_many_arguments)]
+async fn run_scheduled_dedupe(
+    db: Arc<Database>,
+    allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
+    dedupe_active: Arc<AtomicBool>,
+    dedupe_cancel: Arc<AtomicBool>,
+    dedupe_progress: Arc<Mutex<DedupeProgress>>,
+    dedupe_tx: broadcast::Sender<DedupeProgress>,
+    latest_dedupe: Arc<Mutex<Option<DuplicateReport>>>,
+    snapshot: ScanSnapshot,
+    mode: DedupeMode,
+    dedupe_alert_gb: f64,
+    allow_local_webhooks: bool,
+) -> ScheduledRunOutcome {
+    if dedupe_active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return ScheduledRunOutcome {
+            dedupe_groups: None,
+            dedupe_reclaimable_bytes: None,
+            dedupe_at: None,
+            dedupe_note: "Skipped: manual dedupe active".to_string(),
+        };
+    }
+
+    let _active_guard = DedupeActiveGuard(dedupe_active);
+    dedupe_cancel.store(false, Ordering::Release);
+
+    let tier_params = match mode {
+        DedupeMode::Exact => DedupeTierParams::Exact(ExactDedupeParams::default()),
+        DedupeMode::Image => DedupeTierParams::Image(ImageDedupeParams {
+            min_size: 64 * 1024,
+            ..Default::default()
+        }),
+        DedupeMode::Video => DedupeTierParams::Video(VideoDedupeParams {
+            min_size: 1024 * 1024,
+            ..Default::default()
+        }),
+        DedupeMode::Archive => DedupeTierParams::Archive(ArchiveDedupeParams::default()),
+    };
+
+    let root_path = snapshot.root_path.clone();
+    let bloat_total_bytes = snapshot
+        .bloat_report
+        .entries
+        .iter()
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.allocated_bytes));
+
+    let report = match run_dedupe_task(
+        Arc::clone(&db),
+        dedupe_cancel,
+        dedupe_progress,
+        dedupe_tx,
+        latest_dedupe,
+        allowed_media_roots,
+        snapshot,
+        tier_params,
+        KeepPolicy::default(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err((_, err)) => {
+            return ScheduledRunOutcome {
+                dedupe_groups: None,
+                dedupe_reclaimable_bytes: None,
+                dedupe_at: None,
+                dedupe_note: err,
+            };
+        }
+    };
+
+    let settings = {
+        let db_c = Arc::clone(&db);
+        tokio::task::spawn_blocking(move || db_c.get_settings())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    let webhook_url = settings.alerts.webhook_url.trim().to_string();
+    if !webhook_url.is_empty() && dedupe_alert_gb.is_finite() && dedupe_alert_gb > 0.0 {
+        let threshold_bytes_f64 = dedupe_alert_gb * 1_073_741_824.0;
+        let threshold_bytes = if threshold_bytes_f64 >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            threshold_bytes_f64.max(0.0) as u64
+        };
+        if report.physical_reclaimable_bytes > 0
+            && report.physical_reclaimable_bytes >= threshold_bytes
+            && let Err(err) = alerts::send_dedupe_digest_with_local_policy(
+                &webhook_url,
+                &root_path,
+                mode,
+                report.groups_count,
+                report.physical_reclaimable_bytes,
+                bloat_total_bytes,
+                allow_local_webhooks,
+            )
+            .await
+        {
+            eprintln!("[Alerts] Scheduled dedupe digest delivery failed for {root_path}: {err}");
+        }
+    }
+
+    ScheduledRunOutcome {
+        dedupe_groups: Some(report.groups_count as u64),
+        dedupe_reclaimable_bytes: Some(report.physical_reclaimable_bytes),
+        dedupe_at: Some(now_rfc3339()),
+        dedupe_note: report.warnings.join("; "),
+    }
 }
 
 async fn handle_duplicates_events(
@@ -4399,11 +4706,11 @@ mod tests {
 
         // Direct write_csv_field coverage
         let mut buf = Vec::new();
-        super::write_csv_field(&mut buf, "=SUM(A1)");
+        super::write_csv_field(&mut buf, "=SUM(A1)").unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "\"'=SUM(A1)\"");
         for prefix in ["+1", "-2", "@foo", "\tbar", "\rbaz"] {
             let mut b = Vec::new();
-            super::write_csv_field(&mut b, prefix);
+            super::write_csv_field(&mut b, prefix).unwrap();
             let s = String::from_utf8(b).unwrap();
             assert!(s.starts_with("\"'"), "must prefix-quote {prefix}: {s}");
         }
@@ -4824,5 +5131,502 @@ mod tests {
         .await;
         assert_eq!(st_auth, StatusCode::OK);
         assert_eq!(body_auth, fake_jpeg);
+    }
+
+    #[tokio::test]
+    async fn streaming_snapshot_and_export_deliver_valid_gzip_and_plain_json_and_csv() {
+        let (dir, _state, router) = test_app();
+        let root = dir.path().join("stream_root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        // Create enough files so JSON and CSV payloads exceed 64 KiB and exercise multi-chunk streaming.
+        for i in 0..600 {
+            fs::write(
+                root.join("sub")
+                    .join(format!("streaming_payload_sample_file_{i:04}.txt")),
+                b"hello",
+            )
+            .unwrap();
+        }
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        let (st_latest, hdr_latest, body_latest) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/scan/latest")
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_latest, StatusCode::OK);
+        assert!(body_latest.len() > 64 * 1024);
+        assert_eq!(
+            hdr_latest.get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let etag = hdr_latest
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let latest_json: Value =
+            serde_json::from_slice(&body_latest).expect("valid plain latest JSON");
+        let snap_id = latest_json["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            latest_json["root"]["children"][0]["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            600
+        );
+
+        let (st_latest_gz, hdr_latest_gz, body_latest_gz) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/scan/latest")
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_latest_gz, StatusCode::OK);
+        assert_eq!(hdr_latest_gz.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let mut latest_gz_str = String::new();
+        GzDecoder::new(body_latest_gz.as_slice())
+            .read_to_string(&mut latest_gz_str)
+            .expect("valid gzip on /api/scan/latest");
+        let latest_gz_json: Value = serde_json::from_str(&latest_gz_str).unwrap();
+        assert_eq!(latest_gz_json["id"], snap_id);
+
+        // History item streaming + 304 preservation.
+        let (st_hist_gz, hdr_hist_gz, body_hist_gz) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/history/{snap_id}"))
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_hist_gz, StatusCode::OK);
+        assert_eq!(hdr_hist_gz.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let mut hist_gz_str = String::new();
+        GzDecoder::new(body_hist_gz.as_slice())
+            .read_to_string(&mut hist_gz_str)
+            .expect("valid gzip on /api/history/{id}");
+        let hist_gz_json: Value = serde_json::from_str(&hist_gz_str).unwrap();
+        assert_eq!(hist_gz_json["id"], snap_id);
+
+        let (st_304, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/history/{snap_id}"))
+                .header(header::HOST, "localhost:8742")
+                .header(header::IF_NONE_MATCH, etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+
+        // /api/export?format=json plain & gzip.
+        let (st_exp_json, hdr_exp_json, body_exp_json) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/export?format=json")
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_exp_json, StatusCode::OK);
+        assert!(body_exp_json.len() > 64 * 1024);
+        assert_eq!(
+            hdr_exp_json.get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        assert!(
+            hdr_exp_json
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains(".json\"")
+        );
+        let exp_json: Value = serde_json::from_slice(&body_exp_json).expect("valid exported JSON");
+        assert_eq!(exp_json["id"], snap_id);
+
+        let (st_exp_json_gz, hdr_exp_json_gz, body_exp_json_gz) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/export?format=json")
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_exp_json_gz, StatusCode::OK);
+        assert_eq!(
+            hdr_exp_json_gz.get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        let mut exp_json_gz_str = String::new();
+        GzDecoder::new(body_exp_json_gz.as_slice())
+            .read_to_string(&mut exp_json_gz_str)
+            .expect("valid gzip on /api/export?format=json");
+        let exp_json_gz: Value = serde_json::from_str(&exp_json_gz_str).unwrap();
+        assert_eq!(exp_json_gz["id"], snap_id);
+
+        // /api/export?format=csv plain & gzip.
+        let (st_exp_csv, hdr_exp_csv, body_exp_csv) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/export?format=csv")
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_exp_csv, StatusCode::OK);
+        assert!(body_exp_csv.len() > 64 * 1024);
+        assert_eq!(
+            hdr_exp_csv.get(header::CONTENT_TYPE).unwrap(),
+            "text/csv; charset=utf-8"
+        );
+        assert!(
+            hdr_exp_csv
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains(".csv\"")
+        );
+        let csv_plain = String::from_utf8(body_exp_csv).unwrap();
+        assert!(
+            csv_plain
+                .starts_with("Path,Name,Type,Size_Bytes,Allocated_Bytes,Files,Folders,Modified\n")
+        );
+        assert_eq!(csv_plain.lines().count(), 603);
+
+        let (st_exp_csv_gz, hdr_exp_csv_gz, body_exp_csv_gz) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/export?format=csv")
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_exp_csv_gz, StatusCode::OK);
+        assert_eq!(
+            hdr_exp_csv_gz.get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        let mut csv_gz_str = String::new();
+        GzDecoder::new(body_exp_csv_gz.as_slice())
+            .read_to_string(&mut csv_gz_str)
+            .expect("valid gzip on /api/export?format=csv");
+        assert_eq!(csv_gz_str, csv_plain);
+    }
+
+    #[tokio::test]
+    async fn scheduled_scan_runs_auto_dedupe_persists_metrics_and_fires_digest_webhook() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
+        let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+        let state = AppState::with_options_and_config(
+            db,
+            scanner,
+            None,
+            None,
+            Vec::new(),
+            true,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let router = build_router(Arc::clone(&state));
+
+        let scan_root = dir.path().join("dup_media");
+        fs::create_dir_all(&scan_root).unwrap();
+        let dup_payload = vec![0x5Au8; 70 * 1024];
+        fs::write(scan_root.join("alpha.bin"), &dup_payload).unwrap();
+        fs::write(scan_root.join("beta.bin"), &dup_payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = listener.local_addr().unwrap();
+        let hook_url = format!("http://{hook_addr}/hook");
+        let (tx_hook, mut rx_hook) = tokio::sync::mpsc::channel::<Value>(4);
+        let hook_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let tx = tx_hook.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 1024];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let hdrs = String::from_utf8_lossy(&buf[..end]);
+                                    for line in hdrs.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.trim().eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end
+                                    && buf.len() >= end + content_len
+                                {
+                                    if let Ok(val) = serde_json::from_slice::<Value>(
+                                        &buf[end..end + content_len],
+                                    ) {
+                                        let _ = tx.send(val).await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let (st_set, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/settings",
+            Some(json!({
+                "alerts": {
+                    "webhook_url": hook_url,
+                    "volume_percent_threshold": 0,
+                    "growth_gb_threshold": 0
+                }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_set, StatusCode::OK);
+
+        let (st_sched, _, created_sched) = send_json(
+            &router,
+            Method::POST,
+            "/api/schedules",
+            Some(json!({
+                "path": scan_root,
+                "frequency": "daily",
+                "hour": 3,
+                "minute": 0,
+                "enabled": true,
+                "auto_dedupe_mode": "exact",
+                "dedupe_alert_gb": 0.00001
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_sched, StatusCode::OK);
+        let sched_id = created_sched["schedule"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_run, _, _) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/schedules/{sched_id}/run"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_run, StatusCode::OK);
+
+        let mut completed_sched: Option<Value> = None;
+        for _ in 0..200 {
+            let (st_list, _, list_body) =
+                send_json(&router, Method::GET, "/api/schedules", None, None).await;
+            assert_eq!(st_list, StatusCode::OK);
+            let sched_obj = list_body["schedules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"].as_str() == Some(sched_id.as_str()))
+                .cloned();
+            if let Some(s) = sched_obj
+                && s["last_status"].as_str() == Some("ok")
+            {
+                completed_sched = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sched_done =
+            completed_sched.expect("scheduled scan + dedupe should reach last_status=ok");
+        assert_eq!(sched_done["last_status"], "ok");
+        assert_eq!(sched_done["last_dedupe_groups"], 1);
+        assert!(
+            sched_done["last_dedupe_reclaimable_bytes"]
+                .as_u64()
+                .is_some_and(|b| b > 0)
+        );
+        assert!(
+            sched_done["last_dedupe_at"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        let digest_payload = tokio::time::timeout(Duration::from_secs(3), rx_hook.recv())
+            .await
+            .expect("webhook digest should arrive")
+            .expect("webhook channel should yield payload");
+        assert_eq!(digest_payload["event"], "scheduled_dedupe_digest");
+        assert_eq!(digest_payload["mode"], "exact");
+        assert_eq!(digest_payload["groups_count"], 1);
+        assert!(
+            digest_payload["physical_reclaimable_bytes"]
+                .as_u64()
+                .is_some_and(|b| b > 0)
+        );
+        assert!(
+            digest_payload["text"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+        );
+
+        // Updating schedule settings preserves existing last_dedupe_* metrics.
+        let (st_upd, _, updated_sched) = send_json(
+            &router,
+            Method::PUT,
+            &format!("/api/schedules/{sched_id}"),
+            Some(json!({
+                "path": scan_root,
+                "frequency": "daily",
+                "hour": 5,
+                "minute": 30,
+                "enabled": true,
+                "auto_dedupe_mode": "exact",
+                "dedupe_alert_gb": 0.00001
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_upd, StatusCode::OK);
+        assert_eq!(updated_sched["schedule"]["last_dedupe_groups"], 1);
+        assert_eq!(
+            updated_sched["schedule"]["last_dedupe_reclaimable_bytes"],
+            sched_done["last_dedupe_reclaimable_bytes"]
+        );
+
+        hook_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn scheduled_dedupe_skips_cleanly_when_manual_dedupe_is_active() {
+        use std::sync::atomic::Ordering;
+
+        let (dir, state, router) = test_app();
+        let scan_root = dir.path().join("busy_dedupe");
+        fs::create_dir_all(&scan_root).unwrap();
+        let dup_payload = vec![0x33u8; 70 * 1024];
+        fs::write(scan_root.join("one.bin"), &dup_payload).unwrap();
+        fs::write(scan_root.join("two.bin"), &dup_payload).unwrap();
+
+        let (st_sched, _, created_sched) = send_json(
+            &router,
+            Method::POST,
+            "/api/schedules",
+            Some(json!({
+                "path": scan_root,
+                "frequency": "daily",
+                "hour": 3,
+                "minute": 0,
+                "enabled": true,
+                "auto_dedupe_mode": "exact",
+                "dedupe_alert_gb": 0.0
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_sched, StatusCode::OK);
+        let sched_id = created_sched["schedule"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        state.dedupe_active.store(true, Ordering::Release);
+        let (st_run, _, _) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/schedules/{sched_id}/run"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_run, StatusCode::OK);
+
+        let mut completed_sched: Option<Value> = None;
+        for _ in 0..200 {
+            let (st_list, _, list_body) =
+                send_json(&router, Method::GET, "/api/schedules", None, None).await;
+            assert_eq!(st_list, StatusCode::OK);
+            let sched_obj = list_body["schedules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"].as_str() == Some(sched_id.as_str()))
+                .cloned();
+            if let Some(s) = sched_obj
+                && s["last_status"].as_str() == Some("ok")
+            {
+                completed_sched = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        state.dedupe_active.store(false, Ordering::Release);
+
+        let sched_done = completed_sched.expect("scheduled scan should finish with last_status=ok");
+        assert_eq!(sched_done["last_status"], "ok");
+        assert_eq!(
+            sched_done["last_dedupe_note"],
+            "Skipped: manual dedupe active"
+        );
+        assert!(sched_done.get("last_dedupe_groups").is_none());
+        assert!(sched_done.get("last_dedupe_reclaimable_bytes").is_none());
     }
 }
