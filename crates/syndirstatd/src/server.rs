@@ -230,6 +230,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/media/image", get(media::handle_media_image))
         .route("/api/media/video", get(media::handle_media_video))
+        .route(
+            "/api/media/video/storyboard",
+            get(media::handle_media_video_storyboard),
+        )
         .route("/api/remediate/plan", post(handle_remediate_plan))
         .route("/api/remediate/execute", post(handle_remediate_execute))
         .route("/api/remediate/journal", get(handle_remediate_journal))
@@ -4621,5 +4625,204 @@ mod tests {
             .await;
             assert_eq!(st_media, StatusCode::FORBIDDEN);
         }
+    }
+
+    #[tokio::test]
+    async fn media_storyboard_serves_cached_jpeg_and_rejects_traversal_and_symlinks() {
+        use syndirstat_core::models::VideoStoryboard;
+
+        let (dir, state, router) = test_app();
+        let root = dir.path().join("storyboard_root");
+        fs::create_dir_all(&root).unwrap();
+
+        let cached_mp4 = root.join("cached.mp4");
+        fs::write(&cached_mp4, b"synthetic-mp4-container-bytes").unwrap();
+        let corrupt_mp4 = root.join("corrupt.mp4");
+        fs::write(&corrupt_mp4, b"not-a-valid-mp4-stream").unwrap();
+
+        #[cfg(unix)]
+        let intra_symlink = {
+            let link = root.join("link_inside.mp4");
+            std::os::unix::fs::symlink(&cached_mp4, &link).unwrap();
+            link
+        };
+
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/scan",
+            Some(json!({ "path": root })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_scan_done(&router, None, None).await;
+
+        let meta = fs::metadata(&cached_mp4).unwrap();
+        let mtime_ns: i128 = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec().clamp(0, 999_999_999))
+            }
+            #[cfg(not(unix))]
+            {
+                let secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i128)
+                    .unwrap_or(0);
+                secs * 1_000_000_000
+            }
+        };
+        let canon_cached = fs::canonicalize(&cached_mp4).unwrap();
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        state
+            .db
+            .put_cached_video_storyboard(
+                &canon_cached.to_string_lossy(),
+                mtime_ns,
+                meta.len(),
+                &VideoStoryboard {
+                    frames: 5,
+                    duration_ms: 12_345,
+                    jpeg_bytes: fake_jpeg.clone(),
+                },
+            )
+            .unwrap();
+
+        let cached_uri = format!(
+            "/api/media/video/storyboard?path={}&frames=5",
+            url_encode_query_value(&cached_mp4.to_string_lossy())
+        );
+        let (st_ok, hdr_ok, body_ok) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&cached_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(hdr_ok.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert_eq!(hdr_ok.get("x-storyboard-frames").unwrap(), "5");
+        assert_eq!(hdr_ok.get("x-storyboard-duration-ms").unwrap(), "12345");
+        assert_eq!(
+            hdr_ok.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert!(hdr_ok.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body_ok, fake_jpeg);
+
+        // Traversal outside scan root is rejected with 403 Forbidden.
+        let trav_uri = format!(
+            "/api/media/video/storyboard?path={}",
+            url_encode_query_value(&format!("{}/../../etc/passwd", root.display()))
+        );
+        let (st_trav, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&trav_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_trav, StatusCode::FORBIDDEN);
+
+        // Symlink inside scan root pointing to another file is rejected (403) by O_NOFOLLOW / confinement.
+        #[cfg(unix)]
+        {
+            for base in ["/api/media/video/storyboard", "/api/media/video"] {
+                let sym_uri = format!(
+                    "{base}?path={}",
+                    url_encode_query_value(&intra_symlink.to_string_lossy())
+                );
+                let (st_sym, _, _) = send(
+                    &router,
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(&sym_uri)
+                        .header(header::HOST, "localhost:8742")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(
+                    st_sym,
+                    StatusCode::FORBIDDEN,
+                    "must reject symlink on {base}"
+                );
+            }
+        }
+
+        // Uncached corrupt .mp4 (or missing ffmpeg) returns 422 Unprocessable Entity.
+        let corrupt_uri = format!(
+            "/api/media/video/storyboard?path={}",
+            url_encode_query_value(&corrupt_mp4.to_string_lossy())
+        );
+        let (st_corrupt, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&corrupt_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_corrupt, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Auth enforcement when password is enabled.
+        let (st_pw, hdr_pw, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/auth/password",
+            Some(json!({ "current_password": "", "new_password": "secret123" })),
+            None,
+        )
+        .await;
+        assert_eq!(st_pw, StatusCode::OK);
+        let cookie = hdr_pw
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (st_unauth, _, _) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&cached_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        let (st_auth, _, body_auth) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&cached_uri)
+                .header(header::HOST, "localhost:8742")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_auth, StatusCode::OK);
+        assert_eq!(body_auth, fake_jpeg);
     }
 }
