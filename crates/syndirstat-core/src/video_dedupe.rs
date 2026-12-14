@@ -117,7 +117,8 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
     let path_env = std::env::var_os("PATH");
     let fallbacks: Vec<&Path> = FFMPEG_FALLBACK_PATHS.iter().map(Path::new).collect();
 
-    let onnx_model_available = probe_onnx_model_path_with_exe(exe_dir.as_deref()).is_some();
+    let onnx_model_available =
+        cfg!(feature = "onnx") && probe_onnx_model_path_with_exe(exe_dir.as_deref()).is_some();
     let onnx_backend = if onnx_model_available {
         "mobilenetv3_onnx"
     } else {
@@ -3443,5 +3444,13 @@ exit 1
             image::load_from_memory_with_format(&sb_short.jpeg_bytes, image::ImageFormat::Jpeg)
                 .unwrap();
         assert_eq!((img_short.width(), img_short.height()), (480, 90));
+    }
+
+    #[cfg(not(feature = "onnx"))]
+    #[test]
+    fn probe_media_capabilities_reports_fallback_without_onnx_feature() {
+        let caps = probe_media_capabilities();
+        assert!(!caps.onnx_model_available);
+        assert_eq!(caps.onnx_backend, "spatial_hog_fallback");
     }
 }

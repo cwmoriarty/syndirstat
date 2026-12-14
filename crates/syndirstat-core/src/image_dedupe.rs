@@ -104,10 +104,11 @@ impl OnnxEmbedder {
             .ok()?;
         let mut vec = slice.to_vec();
         let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 1e-12 {
-            for v in &mut vec {
-                *v /= norm;
-            }
+        if !norm.is_finite() || norm <= 1e-12 {
+            return None;
+        }
+        for v in &mut vec {
+            *v /= norm;
         }
         Some(vec)
     }
@@ -2283,7 +2284,7 @@ fn emit_cancelled(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use image::{ImageBuffer, Rgb};
     use tempfile::TempDir;
@@ -2292,6 +2293,37 @@ mod tests {
     use crate::models::ScanOptions;
     use crate::platform::MockPlatform;
     use crate::scanner::Scanner;
+
+    static ONNX_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "onnx")]
+    struct OnnxEnvGuard(Option<std::ffi::OsString>);
+
+    #[cfg(feature = "onnx")]
+    impl OnnxEnvGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("SYNDIRSTAT_ONNX_MODEL");
+            // SAFETY: callers hold `ONNX_ENV_LOCK`, serializing all `SYNDIRSTAT_ONNX_MODEL` reads/writes in tests.
+            unsafe {
+                std::env::set_var("SYNDIRSTAT_ONNX_MODEL", path);
+            }
+            Self(prev)
+        }
+    }
+
+    #[cfg(feature = "onnx")]
+    impl Drop for OnnxEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold `ONNX_ENV_LOCK`, serializing all `SYNDIRSTAT_ONNX_MODEL` reads/writes in tests.
+            unsafe {
+                if let Some(val) = self.0.take() {
+                    std::env::set_var("SYNDIRSTAT_ONNX_MODEL", val);
+                } else {
+                    std::env::remove_var("SYNDIRSTAT_ONNX_MODEL");
+                }
+            }
+        }
+    }
 
     fn generate_landscape_photo(w: u32, h: u32) -> DynamicImage {
         let img = ImageBuffer::from_fn(w, h, |x, y| {
@@ -2393,6 +2425,7 @@ mod tests {
 
     #[test]
     fn resized_copy_matches_and_unrelated_image_rejected_across_all_algorithms() {
+        let _env_guard = ONNX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let orig = generate_landscape_photo(256, 192);
         let resized = orig.resize_exact(128, 96, FilterType::Lanczos3);
@@ -2667,153 +2700,141 @@ mod tests {
         assert_eq!(decoded.height(), 64);
     }
 
+    #[cfg(feature = "onnx")]
     #[test]
     fn onnx_mobilenetv3_matches_cropped_photo_and_separates_cache_key_from_spatial_hog() {
+        let _env_guard = ONNX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../build/models/mobilenetv3.onnx")
             .canonicalize()
             .expect("build/models/mobilenetv3.onnx must exist (run scripts/fetch-onnx-model.sh)");
-        let prev_env = std::env::var_os("SYNDIRSTAT_ONNX_MODEL");
-        unsafe {
-            std::env::set_var("SYNDIRSTAT_ONNX_MODEL", &model_path);
-        }
+        let _env_restore = OnnxEnvGuard::set(&model_path);
 
-        let res = std::panic::catch_unwind(|| {
-            let caps = crate::video_dedupe::probe_media_capabilities();
-            assert!(caps.onnx_model_available);
-            assert_eq!(caps.onnx_backend, "mobilenetv3_onnx");
-            assert_eq!(
-                crate::video_dedupe::probe_onnx_model_path().as_deref(),
-                Some(model_path.as_path())
-            );
+        let caps = crate::video_dedupe::probe_media_capabilities();
+        assert!(caps.onnx_model_available);
+        assert_eq!(caps.onnx_backend, "mobilenetv3_onnx");
+        assert_eq!(
+            crate::video_dedupe::probe_onnx_model_path().as_deref(),
+            Some(model_path.as_path())
+        );
 
-            let tmp = TempDir::new().unwrap();
-            let db = Database::new_unchecked_for_test(&tmp.path().join("db")).unwrap();
-            let img_dir = tmp.path().join("photos");
-            fs::create_dir_all(&img_dir).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_unchecked_for_test(&tmp.path().join("db")).unwrap();
+        let img_dir = tmp.path().join("photos");
+        fs::create_dir_all(&img_dir).unwrap();
 
-            let orig = generate_landscape_photo(256, 192);
-            let cropped = orig.crop_imm(20, 15, 216, 162);
-            let unrelated = generate_unrelated_checker_photo(256, 192);
+        let orig = generate_landscape_photo(256, 192);
+        let cropped = orig.crop_imm(20, 15, 216, 162);
+        let unrelated = generate_unrelated_checker_photo(256, 192);
 
-            let orig_path = img_dir.join("orig.png");
-            let cropped_path = img_dir.join("cropped.jpg");
-            let unrelated_path = img_dir.join("unrelated.png");
+        let orig_path = img_dir.join("orig.png");
+        let cropped_path = img_dir.join("cropped.jpg");
+        let unrelated_path = img_dir.join("unrelated.png");
 
-            orig.save(&orig_path).unwrap();
-            cropped.save(&cropped_path).unwrap();
-            unrelated.save(&unrelated_path).unwrap();
+        orig.save(&orig_path).unwrap();
+        cropped.save(&cropped_path).unwrap();
+        unrelated.save(&unrelated_path).unwrap();
 
-            let snap = scan_temp_root(&img_dir);
-            let (_, entries) =
-                collect_matching_files(&snap.tree, &img_dir, None, true, false, |_, _| true);
-            let orig_entry = entries
-                .into_iter()
-                .find(|f| f.path == orig_path)
-                .expect("orig in snapshot");
-            let orig_mtime_ns =
-                combine_mtime_ns(orig_entry.scan_mtime_sec, orig_entry.scan_mtime_nsec);
+        let snap = scan_temp_root(&img_dir);
+        let (_, entries) =
+            collect_matching_files(&snap.tree, &img_dir, None, true, false, |_, _| true);
+        let orig_entry = entries
+            .into_iter()
+            .find(|f| f.path == orig_path)
+            .expect("orig in snapshot");
+        let orig_mtime_ns = combine_mtime_ns(orig_entry.scan_mtime_sec, orig_entry.scan_mtime_nsec);
 
-            // Pre-populate a legacy 128-D spatial-HOG "cnn" row in SQLite to verify zero collision
-            // with "cnn_onnx".
-            let legacy_blob = encode_signature_blob(
-                &ParsedSignature::Cnn(vec![0.1f32; CNN_DIM]),
-                &[0u8; THUMB_BYTES],
-            );
-            let legacy_row = MediaSignatureRow {
-                path: orig_path.to_string_lossy().into_owned(),
-                mtime_ns: orig_mtime_ns,
-                size: orig_entry.scan_size,
-                kind: "image".to_string(),
-                hash_type: "cnn".to_string(),
-                hash_bits: 256,
-                signature_blob: legacy_blob,
-                width: Some(256),
-                height: Some(192),
-                duration_ms: None,
-                codec: Some("png".to_string()),
-                bitrate: None,
-                exif_fields: 0,
-                exif_timestamp: None,
-                corrupt: false,
-                corrupt_reason: None,
-            };
-            db.put_cached_media_signature(&legacy_row).unwrap();
+        // Pre-populate a legacy 128-D spatial-HOG "cnn" row in SQLite to verify zero collision
+        // with "cnn_onnx".
+        let legacy_blob = encode_signature_blob(
+            &ParsedSignature::Cnn(vec![0.1f32; CNN_DIM]),
+            &[0u8; THUMB_BYTES],
+        );
+        let legacy_row = MediaSignatureRow {
+            path: orig_path.to_string_lossy().into_owned(),
+            mtime_ns: orig_mtime_ns,
+            size: orig_entry.scan_size,
+            kind: "image".to_string(),
+            hash_type: "cnn".to_string(),
+            hash_bits: 256,
+            signature_blob: legacy_blob,
+            width: Some(256),
+            height: Some(192),
+            duration_ms: None,
+            codec: Some("png".to_string()),
+            bitrate: None,
+            exif_fields: 0,
+            exif_timestamp: None,
+            corrupt: false,
+            corrupt_reason: None,
+        };
+        db.put_cached_media_signature(&legacy_row).unwrap();
 
-            let cancel = AtomicBool::new(false);
-            let params = ImageDedupeParams {
-                hash_type: ImageHashType::Cnn,
-                hash_bits: 256,
-                similarity_pct: 90.0,
-                ..Default::default()
-            };
+        let cancel = AtomicBool::new(false);
+        let params = ImageDedupeParams {
+            hash_type: ImageHashType::Cnn,
+            hash_bits: 256,
+            similarity_pct: 90.0,
+            ..Default::default()
+        };
 
-            let r1 = find_image_duplicates(
-                &cancel,
-                &snap,
-                &params,
-                Some(&db),
-                &MockPlatform::default(),
-                |_| {},
+        let r1 = find_image_duplicates(
+            &cancel,
+            &snap,
+            &params,
+            Some(&db),
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r1.files_hashed, 3);
+        assert_eq!(r1.groups.len(), 1);
+        let grp = &r1.groups[0];
+        assert_eq!(grp.items.len(), 2);
+        let matched: HashSet<&str> = grp.items.iter().map(|i| i.path.as_str()).collect();
+        assert!(matched.contains(orig_path.to_str().unwrap()));
+        assert!(matched.contains(cropped_path.to_str().unwrap()));
+        assert!(!matched.contains(unrelated_path.to_str().unwrap()));
+
+        // Verify "cnn_onnx" row was stored separately and legacy "cnn" row remained untouched.
+        let onnx_cached = db
+            .get_cached_media_signature(
+                &orig_path.to_string_lossy(),
+                orig_mtime_ns,
+                orig_entry.scan_size,
+                "image",
+                "cnn_onnx",
+                256,
+            )
+            .unwrap()
+            .expect("cnn_onnx row cached");
+        assert_eq!(
+            onnx_cached.signature_blob.len(),
+            10 + 1024 * 4 + THUMB_BYTES
+        );
+        let legacy_still_there = db
+            .get_cached_media_signature(
+                &orig_path.to_string_lossy(),
+                orig_mtime_ns,
+                orig_entry.scan_size,
+                "image",
+                "cnn",
+                256,
             )
             .unwrap();
-            assert_eq!(r1.files_hashed, 3);
-            assert_eq!(r1.groups.len(), 1);
-            let grp = &r1.groups[0];
-            assert_eq!(grp.items.len(), 2);
-            let matched: HashSet<&str> = grp.items.iter().map(|i| i.path.as_str()).collect();
-            assert!(matched.contains(orig_path.to_str().unwrap()));
-            assert!(matched.contains(cropped_path.to_str().unwrap()));
-            assert!(!matched.contains(unrelated_path.to_str().unwrap()));
+        assert_eq!(legacy_still_there, Some(legacy_row));
 
-            // Verify "cnn_onnx" row was stored separately and legacy "cnn" row remained untouched.
-            let onnx_cached = db
-                .get_cached_media_signature(
-                    &orig_path.to_string_lossy(),
-                    orig_mtime_ns,
-                    orig_entry.scan_size,
-                    "image",
-                    "cnn_onnx",
-                    256,
-                )
-                .unwrap()
-                .expect("cnn_onnx row cached");
-            assert!(onnx_cached.signature_blob.len() > CNN_DIM * 4 + THUMB_BYTES);
-            let legacy_still_there = db
-                .get_cached_media_signature(
-                    &orig_path.to_string_lossy(),
-                    orig_mtime_ns,
-                    orig_entry.scan_size,
-                    "image",
-                    "cnn",
-                    256,
-                )
-                .unwrap();
-            assert_eq!(legacy_still_there, Some(legacy_row));
-
-            // Second run hits SQLite "cnn_onnx" cache with zero hashing.
-            let r2 = find_image_duplicates(
-                &cancel,
-                &snap,
-                &params,
-                Some(&db),
-                &MockPlatform::default(),
-                |_| {},
-            )
-            .unwrap();
-            assert_eq!(r2.files_hashed, 0);
-            assert_eq!(r2.groups.len(), 1);
-        });
-
-        unsafe {
-            if let Some(val) = prev_env {
-                std::env::set_var("SYNDIRSTAT_ONNX_MODEL", val);
-            } else {
-                std::env::remove_var("SYNDIRSTAT_ONNX_MODEL");
-            }
-        }
-        if let Err(payload) = res {
-            std::panic::resume_unwind(payload);
-        }
+        // Second run hits SQLite "cnn_onnx" cache with zero hashing.
+        let r2 = find_image_duplicates(
+            &cancel,
+            &snap,
+            &params,
+            Some(&db),
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r2.files_hashed, 0);
+        assert_eq!(r2.groups.len(), 1);
     }
 }

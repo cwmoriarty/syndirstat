@@ -2403,13 +2403,11 @@ dialog::backdrop {
   font-weight: 500;
   background: rgba(15, 15, 16, 0.78);
   color: #ededed;
-  opacity: 0.75;
-  transition: opacity 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
 }
 
 .video-storyboard-seg:hover:not(:disabled) .video-storyboard-pct,
 .video-storyboard-seg:focus-visible .video-storyboard-pct {
-  opacity: 1;
   background: var(--accent);
   color: var(--accent-contrast);
 }

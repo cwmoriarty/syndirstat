@@ -5026,6 +5026,25 @@ mod tests {
         assert!(hdr_ok.get(header::CONTENT_ENCODING).is_none());
         assert_eq!(body_ok, fake_jpeg);
 
+        // `frames=0` normalizes to default `5` before clamping to `3..=8`, matching `generate_video_storyboard`.
+        let zero_frames_uri = format!(
+            "/api/media/video/storyboard?path={}&frames=0",
+            url_encode_query_value(&cached_mp4.to_string_lossy())
+        );
+        let (st_zero, hdr_zero, body_zero) = send(
+            &router,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&zero_frames_uri)
+                .header(header::HOST, "localhost:8742")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_zero, StatusCode::OK);
+        assert_eq!(hdr_zero.get("x-storyboard-frames").unwrap(), "5");
+        assert_eq!(body_zero, fake_jpeg);
+
         // Traversal outside scan root is rejected with 403 Forbidden.
         let trav_uri = format!(
             "/api/media/video/storyboard?path={}",

@@ -4158,19 +4158,27 @@ mod tests {
 
         assert_eq!(report.groups_count, 0);
         assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("oversized_lzma2.7z")),
-            "expected warning for oversized 7z LZMA2 dict, got: {:?}",
+            report.warnings.iter().any(|w| {
+                let lower = w.to_ascii_lowercase();
+                w.contains("oversized_lzma2.7z")
+                    && (lower.contains("max_archive_ram_mb")
+                        || lower.contains("dictionary")
+                        || lower.contains("memory")
+                        || lower.contains("mem"))
+            }),
+            "expected memory/dictionary warning for oversized 7z LZMA2 dict, got: {:?}",
             report.warnings
         );
         assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("oversized_dict.tar.xz")),
-            "expected warning for oversized xz dict, got: {:?}",
+            report.warnings.iter().any(|w| {
+                let lower = w.to_ascii_lowercase();
+                w.contains("oversized_dict.tar.xz")
+                    && (lower.contains("max_archive_ram_mb")
+                        || lower.contains("dictionary")
+                        || lower.contains("memory")
+                        || lower.contains("mem"))
+            }),
+            "expected memory/dictionary warning for oversized xz dict, got: {:?}",
             report.warnings
         );
     }

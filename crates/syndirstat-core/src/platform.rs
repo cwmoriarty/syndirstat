@@ -647,7 +647,7 @@ pub fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<(File, fs::
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -656,6 +656,23 @@ pub fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<(File, fs::
             io::ErrorKind::InvalidInput,
             format!("path is not a regular file: {}", path.display()),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: `fd` is a valid open file descriptor and clearing `O_NONBLOCK` restores standard blocking I/O on the verified regular file.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     Ok((file, meta))
 }
@@ -975,5 +992,19 @@ mod tests {
         let (_file, meta) = open_regular_nofollow(&real_file, false).unwrap();
         assert!(meta.file_type().is_file());
         assert_eq!(meta.len(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        let c_fifo = path_to_cstring(&fifo).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path for creating a temporary test FIFO.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let err = open_regular_nofollow(&fifo, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

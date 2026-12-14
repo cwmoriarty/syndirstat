@@ -308,10 +308,10 @@ pub async fn handle_media_video_storyboard(
         );
     }
 
-    let frames = q
-        .frames
-        .unwrap_or(STORYBOARD_DEFAULT_FRAMES)
-        .clamp(STORYBOARD_MIN_FRAMES, STORYBOARD_MAX_FRAMES);
+    let frames = match q.frames {
+        None | Some(0) => STORYBOARD_DEFAULT_FRAMES,
+        Some(n) => n.clamp(STORYBOARD_MIN_FRAMES, STORYBOARD_MAX_FRAMES),
+    };
 
     let state_precheck = Arc::clone(&state);
     let raw_path_precheck = raw_path.clone();
