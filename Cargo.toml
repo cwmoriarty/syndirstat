@@ -26,6 +26,7 @@ serde_json = { version = "1", features = ["unbounded_depth"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
 tokio = { version = "1", features = ["sync"] }
+tract-onnx = { version = "0.23", default-features = false }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 blake3 = "1"
 sha2 = "0.10"

@@ -21,6 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tokio.workspace = true
+tract-onnx.workspace = true
 xattr.workspace = true
 xxhash-rust.workspace = true
 

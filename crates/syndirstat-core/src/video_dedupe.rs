@@ -107,7 +107,13 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
     let path_env = std::env::var_os("PATH");
     let fallbacks: Vec<&Path> = FFMPEG_FALLBACK_PATHS.iter().map(Path::new).collect();
 
-    let onnx_model_available = probe_onnx_model(exe_dir.as_deref());
+    let onnx_model_available = probe_onnx_model_path_with_exe(exe_dir.as_deref()).is_some();
+    let onnx_backend = if onnx_model_available {
+        "mobilenetv3_onnx"
+    } else {
+        "spatial_hog_fallback"
+    }
+    .to_string();
     let dri_available = Path::new("/dev/dri/renderD128").exists();
     let candidates =
         collect_ffmpeg_candidates_in(exe_dir.as_deref(), path_env.as_deref(), &fallbacks);
@@ -147,6 +153,7 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
             vaapi: false,
             qsv: false,
             onnx_model_available,
+            onnx_backend,
         };
     };
 
@@ -160,20 +167,37 @@ fn probe_media_capabilities_for(hwaccel_mode: HwAccelMode) -> MediaCapabilities 
         vaapi,
         qsv,
         onnx_model_available,
+        onnx_backend,
     }
 }
 
-fn probe_onnx_model(exe_dir: Option<&Path>) -> bool {
+/// Discovers the bundled or overridden `MobileNetV3` ONNX model path, if present.
+pub fn probe_onnx_model_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    probe_onnx_model_path_with_exe(exe_dir.as_deref())
+}
+
+fn probe_onnx_model_path_with_exe(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Some(raw) = std::env::var_os("SYNDIRSTAT_ONNX_MODEL")
+        && !raw.is_empty()
+    {
+        candidates.push(PathBuf::from(raw));
+    }
     if let Some(dir) = exe_dir {
         candidates.push(dir.join("models").join("mobilenetv3.onnx"));
-        candidates.push(dir.join("models").join("mobilenet.onnx"));
-        candidates.push(dir.join("mobilenet.onnx"));
+        candidates.push(dir.join("..").join("models").join("mobilenetv3.onnx"));
     }
     candidates.push(PathBuf::from(
         "/var/packages/syn-dirstat/target/models/mobilenetv3.onnx",
     ));
-    candidates.into_iter().any(|p| p.is_file())
+    candidates.push(PathBuf::from(
+        "/usr/local/share/syndirstat/models/mobilenetv3.onnx",
+    ));
+    candidates.push(PathBuf::from("build/models/mobilenetv3.onnx"));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn collect_ffmpeg_candidates_in(

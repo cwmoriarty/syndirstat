@@ -8,9 +8,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AccessError, AppSettings, BloatReport, BtrfsInfo, ComparisonResult, ExtensionStat,
-    ScanSchedule, ScanSnapshot, ShareSize, SnapshotSummary, VolumeInfo, new_uuid_v4, now_rfc3339,
-    now_unix_secs, unix_to_rfc3339,
+    AccessError, AppSettings, BloatReport, BtrfsInfo, ComparisonResult, DedupeMode, ExtensionStat,
+    ScanSchedule, ScanSnapshot, ShareSize, SnapshotSummary, VideoStoryboard, VolumeInfo,
+    new_uuid_v4, now_rfc3339, now_unix_secs, unix_to_rfc3339,
 };
 pub use crate::models::{ArchiveEntryRow, CachedHashRow, JournalEntry, MediaSignatureRow};
 use crate::platform::ensure_local_db_dir;
@@ -55,7 +55,13 @@ CREATE TABLE IF NOT EXISTS schedules (
     next_run_at TEXT DEFAULT '',
     last_status TEXT DEFAULT '',
     last_error TEXT DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    auto_dedupe_mode TEXT DEFAULT '',
+    dedupe_alert_gb REAL NOT NULL DEFAULT 0,
+    last_dedupe_groups INTEGER,
+    last_dedupe_reclaimable_bytes INTEGER,
+    last_dedupe_at TEXT DEFAULT '',
+    last_dedupe_note TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS file_hashes (
@@ -103,6 +109,15 @@ CREATE TABLE IF NOT EXISTS media_signatures (
 );
 DROP INDEX IF EXISTS idx_media_signatures_path;
 CREATE INDEX IF NOT EXISTS idx_media_signatures_kind_hash ON media_signatures(kind, hash_type, hash_bits);
+
+CREATE TABLE IF NOT EXISTS video_storyboards (
+    path TEXT PRIMARY KEY,
+    mtime_ns TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    frames INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    jpeg_blob BLOB NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS remediation_journal (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,10 +234,42 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<SnapshotSummary> {
     })
 }
 
+fn dedupe_mode_to_str(mode: Option<DedupeMode>) -> &'static str {
+    match mode {
+        Some(DedupeMode::Exact) => "exact",
+        Some(DedupeMode::Image) => "image",
+        Some(DedupeMode::Video) => "video",
+        Some(DedupeMode::Archive) => "archive",
+        None => "",
+    }
+}
+
+fn str_to_dedupe_mode(raw: &str) -> Option<DedupeMode> {
+    match raw.trim() {
+        "exact" => Some(DedupeMode::Exact),
+        "image" => Some(DedupeMode::Image),
+        "video" => Some(DedupeMode::Video),
+        "archive" => Some(DedupeMode::Archive),
+        _ => None,
+    }
+}
+
+fn existing_table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, DbError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    Ok(rows.collect::<rusqlite::Result<HashSet<String>>>()?)
+}
+
 fn map_schedule_row(row: &Row<'_>) -> rusqlite::Result<ScanSchedule> {
     let enabled_int: i64 = row.get(6)?;
     let last_run: String = row.get(7)?;
     let next_run: String = row.get(8)?;
+    let auto_mode_raw: String = row.get(12)?;
+    let alert_gb_raw: f64 = row.get(13)?;
+    let last_dedupe_groups_raw: Option<i64> = row.get(14)?;
+    let last_dedupe_reclaimable_raw: Option<i64> = row.get(15)?;
+    let last_dedupe_at_raw: String = row.get(16)?;
+    let last_dedupe_note: String = row.get(17)?;
     Ok(ScanSchedule {
         id: row.get(0)?,
         path: row.get(1)?,
@@ -244,6 +291,20 @@ fn map_schedule_row(row: &Row<'_>) -> rusqlite::Result<ScanSchedule> {
         last_status: row.get(9)?,
         last_error: row.get(10)?,
         created_at: row.get(11)?,
+        auto_dedupe_mode: str_to_dedupe_mode(&auto_mode_raw),
+        dedupe_alert_gb: if alert_gb_raw.is_finite() && alert_gb_raw >= 0.0 {
+            alert_gb_raw
+        } else {
+            0.0
+        },
+        last_dedupe_groups: last_dedupe_groups_raw.map(i64_to_u64),
+        last_dedupe_reclaimable_bytes: last_dedupe_reclaimable_raw.map(i64_to_u64),
+        last_dedupe_at: if last_dedupe_at_raw.is_empty() {
+            None
+        } else {
+            Some(last_dedupe_at_raw)
+        },
+        last_dedupe_note,
     })
 }
 
@@ -285,19 +346,28 @@ impl Database {
     fn migrate(conn: &Connection) -> Result<(), DbError> {
         conn.execute_batch(SCHEMA_SQL)?;
 
-        let existing_cols: HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(snapshots)")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            rows.collect::<rusqlite::Result<HashSet<String>>>()?
-        };
-
+        let snapshot_cols = existing_table_columns(conn, "snapshots")?;
         for (col, ty) in [
             ("volume_info_json", "TEXT"),
             ("meta_json", "TEXT"),
             ("bloat_json", "TEXT"),
         ] {
-            if !existing_cols.contains(col) {
+            if !snapshot_cols.contains(col) {
                 conn.execute(&format!("ALTER TABLE snapshots ADD COLUMN {col} {ty}"), [])?;
+            }
+        }
+
+        let schedule_cols = existing_table_columns(conn, "schedules")?;
+        for (col, ty) in [
+            ("auto_dedupe_mode", "TEXT DEFAULT ''"),
+            ("dedupe_alert_gb", "REAL NOT NULL DEFAULT 0"),
+            ("last_dedupe_groups", "INTEGER"),
+            ("last_dedupe_reclaimable_bytes", "INTEGER"),
+            ("last_dedupe_at", "TEXT DEFAULT ''"),
+            ("last_dedupe_note", "TEXT DEFAULT ''"),
+        ] {
+            if !schedule_cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE schedules ADD COLUMN {col} {ty}"), [])?;
             }
         }
         Ok(())
@@ -556,7 +626,10 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, path, frequency, hour, minute, weekday, enabled,
                     COALESCE(last_run_at, ''), COALESCE(next_run_at, ''),
-                    COALESCE(last_status, ''), COALESCE(last_error, ''), created_at
+                    COALESCE(last_status, ''), COALESCE(last_error, ''), created_at,
+                    COALESCE(auto_dedupe_mode, ''), COALESCE(dedupe_alert_gb, 0.0),
+                    last_dedupe_groups, last_dedupe_reclaimable_bytes,
+                    COALESCE(last_dedupe_at, ''), COALESCE(last_dedupe_note, '')
              FROM schedules
              ORDER BY created_at ASC, rowid ASC",
         )?;
@@ -570,7 +643,10 @@ impl Database {
             .query_row(
                 "SELECT id, path, frequency, hour, minute, weekday, enabled,
                         COALESCE(last_run_at, ''), COALESCE(next_run_at, ''),
-                        COALESCE(last_status, ''), COALESCE(last_error, ''), created_at
+                        COALESCE(last_status, ''), COALESCE(last_error, ''), created_at,
+                        COALESCE(auto_dedupe_mode, ''), COALESCE(dedupe_alert_gb, 0.0),
+                        last_dedupe_groups, last_dedupe_reclaimable_bytes,
+                        COALESCE(last_dedupe_at, ''), COALESCE(last_dedupe_note, '')
                  FROM schedules
                  WHERE id = ?1",
                 [id],
@@ -590,13 +666,24 @@ impl Database {
         let enabled_int: i64 = if schedule.enabled { 1 } else { 0 };
         let last_run = schedule.last_run_at.as_deref().unwrap_or("");
         let next_run = schedule.next_run_at.as_deref().unwrap_or("");
+        let auto_mode = dedupe_mode_to_str(schedule.auto_dedupe_mode);
+        let alert_gb = if schedule.dedupe_alert_gb.is_finite() && schedule.dedupe_alert_gb >= 0.0 {
+            schedule.dedupe_alert_gb
+        } else {
+            0.0
+        };
+        let last_dedupe_groups = schedule.last_dedupe_groups.map(u64_to_i64);
+        let last_dedupe_reclaimable = schedule.last_dedupe_reclaimable_bytes.map(u64_to_i64);
+        let last_dedupe_at = schedule.last_dedupe_at.as_deref().unwrap_or("");
 
         let conn = self.conn.lock().expect("database mutex poisoned");
         conn.execute(
             "INSERT INTO schedules (
                 id, path, frequency, hour, minute, weekday, enabled,
-                last_run_at, next_run_at, last_status, last_error, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                last_run_at, next_run_at, last_status, last_error, created_at,
+                auto_dedupe_mode, dedupe_alert_gb, last_dedupe_groups,
+                last_dedupe_reclaimable_bytes, last_dedupe_at, last_dedupe_note
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             ON CONFLICT(id) DO UPDATE SET
                 path = excluded.path,
                 frequency = excluded.frequency,
@@ -607,7 +694,13 @@ impl Database {
                 last_run_at = excluded.last_run_at,
                 next_run_at = excluded.next_run_at,
                 last_status = excluded.last_status,
-                last_error = excluded.last_error",
+                last_error = excluded.last_error,
+                auto_dedupe_mode = excluded.auto_dedupe_mode,
+                dedupe_alert_gb = excluded.dedupe_alert_gb,
+                last_dedupe_groups = excluded.last_dedupe_groups,
+                last_dedupe_reclaimable_bytes = excluded.last_dedupe_reclaimable_bytes,
+                last_dedupe_at = excluded.last_dedupe_at,
+                last_dedupe_note = excluded.last_dedupe_note",
             params![
                 schedule.id,
                 schedule.path,
@@ -621,6 +714,12 @@ impl Database {
                 schedule.last_status,
                 schedule.last_error,
                 schedule.created_at,
+                auto_mode,
+                alert_gb,
+                last_dedupe_groups,
+                last_dedupe_reclaimable,
+                last_dedupe_at,
+                schedule.last_dedupe_note,
             ],
         )?;
         Ok(())
@@ -952,6 +1051,70 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_cached_video_storyboard(
+        &self,
+        path: &str,
+        mtime_ns: i128,
+        size: u64,
+        frames: u8,
+    ) -> Result<Option<VideoStoryboard>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT frames, duration_ms, jpeg_blob
+             FROM video_storyboards
+             WHERE path = ?1 AND mtime_ns = ?2 AND size = ?3 AND frames = ?4",
+        )?;
+        let row = stmt
+            .query_row(
+                params![
+                    path,
+                    mtime_ns.to_string(),
+                    u64_to_i64(size),
+                    i64::from(frames)
+                ],
+                |row| {
+                    let frames_raw: i64 = row.get(0)?;
+                    let duration_raw: i64 = row.get(1)?;
+                    Ok(VideoStoryboard {
+                        frames: frames_raw.clamp(0, i64::from(u8::MAX)) as u8,
+                        duration_ms: i64_to_u64(duration_raw),
+                        jpeg_bytes: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn put_cached_video_storyboard(
+        &self,
+        path: &str,
+        mtime_ns: i128,
+        size: u64,
+        sb: &VideoStoryboard,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO video_storyboards (path, mtime_ns, size, frames, duration_ms, jpeg_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET
+                 mtime_ns = excluded.mtime_ns,
+                 size = excluded.size,
+                 frames = excluded.frames,
+                 duration_ms = excluded.duration_ms,
+                 jpeg_blob = excluded.jpeg_blob",
+            params![
+                path,
+                mtime_ns.to_string(),
+                u64_to_i64(size),
+                i64::from(sb.frames),
+                u64_to_i64(sb.duration_ms),
+                sb.jpeg_bytes,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn invalidate_path_prefix(&self, prefix: &str) -> Result<u64, DbError> {
         if prefix.is_empty() {
             return Ok(0);
@@ -983,8 +1146,12 @@ impl Database {
             "DELETE FROM media_signatures WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
             params![clean, child_start, child_end],
         )?;
+        let deleted_storyboards = tx.execute(
+            "DELETE FROM video_storyboards WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            params![clean, child_start, child_end],
+        )?;
         tx.commit()?;
-        Ok((deleted_hashes + deleted_archives + deleted_media) as u64)
+        Ok((deleted_hashes + deleted_archives + deleted_media + deleted_storyboards) as u64)
     }
 
     pub fn append_journal(&self, entry: &JournalEntry) -> Result<i64, DbError> {
@@ -1908,6 +2075,145 @@ mod tests {
             )
             .unwrap(),
             Some(row_ab)
+        );
+    }
+
+    #[test]
+    fn migrates_v30_schedules_and_caches_video_storyboards_with_prefix_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("syndirstat.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schedules (
+                    id TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    frequency TEXT NOT NULL,
+                    hour INTEGER NOT NULL DEFAULT 3,
+                    minute INTEGER NOT NULL DEFAULT 0,
+                    weekday INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT DEFAULT '',
+                    next_run_at TEXT DEFAULT '',
+                    last_status TEXT DEFAULT '',
+                    last_error TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO schedules (
+                    id, path, frequency, hour, minute, weekday, enabled,
+                    last_run_at, next_run_at, last_status, last_error, created_at
+                ) VALUES (
+                    'sched-v30', '/volume1/photos', 'daily', 3, 15, 0, 1,
+                    '2026-12-01T03:15:00Z', '2026-12-02T03:15:00Z', 'ok', '', '2026-12-01T00:00:00Z'
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+        let existing = db.get_schedule("sched-v30").unwrap();
+        assert_eq!(existing.path, "/volume1/photos");
+        assert_eq!(existing.last_status, "ok");
+        assert_eq!(existing.auto_dedupe_mode, None);
+        assert!((existing.dedupe_alert_gb - 0.0).abs() < f64::EPSILON);
+        assert_eq!(existing.last_dedupe_groups, None);
+        assert_eq!(existing.last_dedupe_reclaimable_bytes, None);
+        assert_eq!(existing.last_dedupe_at, None);
+        assert!(existing.last_dedupe_note.is_empty());
+
+        let mut sched = ScanSchedule {
+            path: "/volume1/media".to_string(),
+            frequency: "weekly".to_string(),
+            hour: 4,
+            minute: 30,
+            weekday: 2,
+            enabled: true,
+            auto_dedupe_mode: Some(crate::models::DedupeMode::Image),
+            dedupe_alert_gb: 12.5,
+            last_dedupe_groups: Some(7),
+            last_dedupe_reclaimable_bytes: Some(4_200_000_000),
+            last_dedupe_at: Some("2026-12-09T04:45:00Z".to_string()),
+            last_dedupe_note: "completed with 1 warning".to_string(),
+            ..Default::default()
+        };
+        db.save_schedule(&mut sched).unwrap();
+        let round_trip = db.get_schedule(&sched.id).unwrap();
+        assert_eq!(
+            round_trip.auto_dedupe_mode,
+            Some(crate::models::DedupeMode::Image)
+        );
+        assert!((round_trip.dedupe_alert_gb - 12.5).abs() < f64::EPSILON);
+        assert_eq!(round_trip.last_dedupe_groups, Some(7));
+        assert_eq!(
+            round_trip.last_dedupe_reclaimable_bytes,
+            Some(4_200_000_000)
+        );
+        assert_eq!(
+            round_trip.last_dedupe_at.as_deref(),
+            Some("2026-12-09T04:45:00Z")
+        );
+        assert_eq!(round_trip.last_dedupe_note, "completed with 1 warning");
+
+        let sb_a = crate::models::VideoStoryboard {
+            frames: 5,
+            duration_ms: 42_500,
+            jpeg_bytes: vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9],
+        };
+        let sb_other = crate::models::VideoStoryboard {
+            frames: 5,
+            duration_ms: 15_000,
+            jpeg_bytes: vec![0xFF, 0xD8, 0x03, 0x04, 0xFF, 0xD9],
+        };
+        let mtime_a: i128 = 1_700_000_000_123_456_789;
+        let mtime_other: i128 = 1_700_000_000_987_654_321;
+
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos/a.mp4", mtime_a, 9_000_000, 5)
+                .unwrap(),
+            None
+        );
+        db.put_cached_video_storyboard("/vol/videos/a.mp4", mtime_a, 9_000_000, &sb_a)
+            .unwrap();
+        db.put_cached_video_storyboard(
+            "/vol/videos_other/b.mp4",
+            mtime_other,
+            5_000_000,
+            &sb_other,
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos/a.mp4", mtime_a, 9_000_000, 5)
+                .unwrap(),
+            Some(sb_a.clone())
+        );
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos/a.mp4", mtime_a + 1, 9_000_000, 5)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos/a.mp4", mtime_a, 9_000_001, 5)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos/a.mp4", mtime_a, 9_000_000, 4)
+                .unwrap(),
+            None
+        );
+
+        let cleared = db.invalidate_path_prefix("/vol/videos").unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos/a.mp4", mtime_a, 9_000_000, 5)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_cached_video_storyboard("/vol/videos_other/b.mp4", mtime_other, 5_000_000, 5)
+                .unwrap(),
+            Some(sb_other)
         );
     }
 }
