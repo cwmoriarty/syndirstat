@@ -4,12 +4,15 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "onnx")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
+#[cfg(feature = "onnx")]
 use tract_onnx::prelude::*;
 
 use crate::db::Database;
@@ -32,17 +35,22 @@ const THUMB_SIZE: usize = 32;
 const THUMB_BYTES: usize = THUMB_SIZE * THUMB_SIZE;
 const HAAR_TOP_COEFFS: usize = 40;
 const CNN_DIM: usize = 128;
+#[cfg(feature = "onnx")]
 const ONNX_INPUT_SIZE: u32 = 224;
+#[cfg(feature = "onnx")]
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+#[cfg(feature = "onnx")]
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const SIG_BLOB_MAGIC: &[u8; 4] = b"SDSI";
 const SIG_BLOB_VERSION: u8 = 1;
 
+#[cfg(feature = "onnx")]
 struct OnnxEmbedder {
     runnable: Arc<TypedRunnableModel>,
     output_dim: usize,
 }
 
+#[cfg(feature = "onnx")]
 impl OnnxEmbedder {
     fn load(path: &Path) -> Option<Self> {
         let model = tract_onnx::onnx()
@@ -105,10 +113,13 @@ impl OnnxEmbedder {
     }
 }
 
+#[cfg(feature = "onnx")]
 type CachedOnnxRunner = Option<(PathBuf, Arc<OnnxEmbedder>)>;
 
+#[cfg(feature = "onnx")]
 static ONNX_RUNNER: OnceLock<Mutex<CachedOnnxRunner>> = OnceLock::new();
 
+#[cfg(feature = "onnx")]
 fn get_onnx_embedder() -> Option<Arc<OnnxEmbedder>> {
     let model_path = crate::video_dedupe::probe_onnx_model_path()?;
     let cache = ONNX_RUNNER.get_or_init(|| Mutex::new(None));
@@ -121,6 +132,23 @@ fn get_onnx_embedder() -> Option<Arc<OnnxEmbedder>> {
     let embedder = Arc::new(OnnxEmbedder::load(&model_path)?);
     *guard = Some((model_path, Arc::clone(&embedder)));
     Some(embedder)
+}
+
+#[cfg(not(feature = "onnx"))]
+struct OnnxEmbedder {
+    output_dim: usize,
+}
+
+#[cfg(not(feature = "onnx"))]
+impl OnnxEmbedder {
+    fn embed(&self, _img: &DynamicImage) -> Option<Vec<f32>> {
+        None
+    }
+}
+
+#[cfg(not(feature = "onnx"))]
+fn get_onnx_embedder() -> Option<Arc<OnnxEmbedder>> {
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

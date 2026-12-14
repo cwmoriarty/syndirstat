@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 license = "MIT"
 
@@ -38,3 +38,27 @@ tempfile = "3"
 strip = true
 lto = "thin"
 codegen-units = 1
+
+[profile.release.package.tract-core]
+opt-level = "z"
+
+[profile.release.package.tract-data]
+opt-level = "z"
+
+[profile.release.package.tract-extra]
+opt-level = "z"
+
+[profile.release.package.tract-hir]
+opt-level = "z"
+
+[profile.release.package.tract-linalg]
+opt-level = "z"
+
+[profile.release.package.tract-nnef]
+opt-level = "z"
+
+[profile.release.package.tract-onnx]
+opt-level = "z"
+
+[profile.release.package.tract-onnx-opl]
+opt-level = "z"

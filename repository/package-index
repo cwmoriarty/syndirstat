@@ -2,15 +2,15 @@
   "packages": [
     {
       "package": "syn-dirstat",
-      "version": "3.0.0-0001",
+      "version": "3.1.0-0001",
       "dname": "SynDirStat",
       "name": "SynDirStat",
-      "desc": "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image/Video duplicates with LBA-sorted reads, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
-      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.0.0.spk",
-      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v3.0.0/syn-dirstat-all-3.0.0.spk",
-      "md5": "1f8c21f3a33f788e365607b07450734e",
-      "sha256": "1c6b27592c0e59e81b191363178abd1aaa8979a10f82ebe1c8b4847e021bca09",
-      "size": 27965440,
+      "desc": "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image (MobileNetV3 ONNX) or Video (5-frame storyboards) duplicates with LBA-sorted reads, runs optional scheduled dedupe digests, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
+      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.1.0.spk",
+      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v3.1.0/syn-dirstat-all-3.1.0.spk",
+      "md5": "c86234ea6cc68c7340cc799edd2991a4",
+      "sha256": "d174f1f408e6d654352a63760f44e7daa2466e917667454747d39a52a7428afd",
+      "size": 38543360,
       "icon": "https://cpan.zip/packages/syndirstat/icon_256.png",
       "thumbnail": [
         "https://cpan.zip/packages/syndirstat/icon_72.png",
@@ -33,7 +33,7 @@
       "maintainer_url": "https://github.com/cwmoriarty",
       "distributor": "cwmoriarty",
       "distributor_url": "https://cpan.zip/",
-      "changelog": "3.0.0-0001: Added multi-tier deduplication (Archive X-Ray, perceptual Image similarity with Diff Loupe, perceptual Video similarity with Dual Video Reviewer), interactive syndirstat-tui SSH TUI, and bundled static LGPLv2.1 ffmpeg.",
+      "changelog": "3.1.0-0001: Added bundled MobileNetV3-Small ONNX image embeddings, on-demand video storyboard filmstrips, scheduled dedupe digest alerts, streaming snapshot/export responses, bounded XZ/LZMA2 decompression via lzma-rust2, O_NOFOLLOW/fstat hardening, and DSM scanner settings.",
       "arch": [
         "noarch",
         "all",

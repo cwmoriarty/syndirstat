@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["onnx"]
+onnx = ["dep:tract-onnx"]
+
 [dependencies]
 blake3.workspace = true
 bzip2-rs.workspace = true
@@ -21,7 +25,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tokio.workspace = true
-tract-onnx.workspace = true
+tract-onnx = { workspace = true, optional = true }
 xattr.workspace = true
 xxhash-rust.workspace = true
 

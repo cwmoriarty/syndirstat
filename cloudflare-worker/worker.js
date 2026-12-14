@@ -14,13 +14,13 @@ const FALLBACK_CATALOG = {
   packages: [
     {
       package: "syn-dirstat",
-      version: "3.0.0-0001",
+      version: "3.1.0-0001",
       dname: "SynDirStat",
       name: "SynDirStat",
-      desc: "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image/Video duplicates with LBA-sorted reads, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
-      link: "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.0.0.spk",
-      md5: "44e7c002728ee73410589270fd9bb629",
-      size: 28252160,
+      desc: "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image (MobileNetV3 ONNX) or Video (5-frame storyboards) duplicates with LBA-sorted reads, runs optional scheduled dedupe digests, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
+      link: "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.1.0.spk",
+      md5: "c86234ea6cc68c7340cc799edd2991a4",
+      size: 38543360,
       thumbnail: [
         "https://cpan.zip/packages/syndirstat/icon_72.png",
         "https://cpan.zip/packages/syndirstat/icon_256.png"
