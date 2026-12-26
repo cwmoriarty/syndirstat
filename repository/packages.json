@@ -2,15 +2,15 @@
   "packages": [
     {
       "package": "syn-dirstat",
-      "version": "3.1.0-0001",
+      "version": "3.2.0-0001",
       "dname": "SynDirStat",
       "name": "SynDirStat",
       "desc": "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into cushion treemaps, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image (MobileNetV3 ONNX) or Video (5-frame storyboards) duplicates with LBA-sorted reads, runs optional scheduled dedupe digests, includes an interactive SSH TUI and bundled LGPLv2.1 ffmpeg, and reclaims space via Btrfs reflink or #recycle.",
-      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.1.0.spk",
-      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v3.1.0/syn-dirstat-all-3.1.0.spk",
-      "md5": "216683e07c59765a39290b09ef5f6b80",
-      "sha256": "35cbbcfa5c7a253682b731255935afd6125f2f7f787c6ca7df07c0c432491ba4",
-      "size": 38543360,
+      "link": "https://cpan.zip/packages/syndirstat/syn-dirstat-all-3.2.0.spk",
+      "fallback_link": "https://github.com/cwmoriarty/cwmoriarty/releases/download/v3.2.0/syn-dirstat-all-3.2.0.spk",
+      "md5": "6c06ec9d9c09360f00e002e0c3a60a1e",
+      "sha256": "77a6f677ff8e7e57834c67501f972bae40f6db9ca6687262b48ec4489bd557ae",
+      "size": 38625280,
       "icon": "https://cpan.zip/packages/syndirstat/icon_256.png",
       "thumbnail": [
         "https://cpan.zip/packages/syndirstat/icon_72.png",
@@ -33,7 +33,7 @@
       "maintainer_url": "https://github.com/cwmoriarty",
       "distributor": "cwmoriarty",
       "distributor_url": "https://cpan.zip/",
-      "changelog": "3.1.0-0001: Added bundled MobileNetV3-Small ONNX image embeddings, on-demand video storyboard filmstrips, scheduled dedupe digest alerts, streaming snapshot/export responses, bounded XZ/LZMA2 decompression via lzma-rust2, O_NOFOLLOW/fstat hardening, and DSM scanner settings.",
+      "changelog": "3.2.0-0001: Added bundled MobileNetV3-Small ONNX image embeddings, on-demand video storyboard filmstrips, scheduled dedupe digest alerts, streaming snapshot/export responses, bounded XZ/LZMA2 decompression via lzma-rust2, O_NOFOLLOW/fstat hardening, and DSM scanner settings.",
       "arch": [
         "noarch",
         "all",

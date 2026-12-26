@@ -45,6 +45,13 @@ pub struct MountEntry {
 pub trait PlatformOps: Send + Sync {
     fn pool_for_dev(&self, dev: u64, path: &Path) -> PoolInfo;
     fn inspect_extents(&self, path: &Path, logical_size: u64) -> io::Result<ExtentSummary>;
+    /// Fast single-extent LBA lookup used for rotational HDD elevator sorting.
+    /// Defaults to `inspect_extents().first_lba`, while `RealPlatform` on Linux issues
+    /// a single `FS_IOC_FIEMAP` call with `fm_extent_count = 1`.
+    fn first_lba(&self, path: &Path, logical_size: u64) -> io::Result<u64> {
+        self.inspect_extents(path, logical_size)
+            .map(|summary| summary.first_lba)
+    }
     fn dedupe_extents(&self, keeper: &Path, target: &Path, len: u64) -> io::Result<u64>;
     fn mount_points(&self) -> HashSet<PathBuf>;
 }
@@ -59,6 +66,10 @@ impl PlatformOps for RealPlatform {
 
     fn inspect_extents(&self, path: &Path, logical_size: u64) -> io::Result<ExtentSummary> {
         real_inspect_extents(path, logical_size)
+    }
+
+    fn first_lba(&self, path: &Path, logical_size: u64) -> io::Result<u64> {
+        real_first_lba(path, logical_size)
     }
 
     fn dedupe_extents(&self, keeper: &Path, target: &Path, len: u64) -> io::Result<u64> {
@@ -658,6 +669,76 @@ fn real_inspect_extents(path: &Path, logical_size: u64) -> io::Result<ExtentSumm
     })
 }
 
+#[cfg(target_os = "linux")]
+fn real_first_lba(path: &Path, logical_size: u64) -> io::Result<u64> {
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+
+    const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FiemapExtent {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    struct FiemapSingle {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        fm_extents: [FiemapExtent; 1],
+    }
+
+    if logical_size == 0 {
+        return Ok(0);
+    }
+
+    let file = File::open(path)?;
+    let fd = file.as_raw_fd();
+    let mut req = FiemapSingle {
+        fm_start: 0,
+        fm_length: u64::MAX,
+        fm_flags: 0,
+        fm_mapped_extents: 0,
+        fm_extent_count: 1,
+        fm_reserved: 0,
+        fm_extents: [FiemapExtent::default(); 1],
+    };
+
+    // SAFETY: `fd` is an open file descriptor and `req` is a `#[repr(C)]` `struct fiemap` buffer for 1 extent.
+    let rc = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP, &mut req) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
+        ) {
+            return Ok(0);
+        }
+        return Err(err);
+    }
+    if req.fm_mapped_extents == 0 {
+        return Ok(0);
+    }
+    let ext = req.fm_extents[0];
+    let (has_physical_block, _, _) =
+        classify_fiemap_extent(ext.fe_flags, ext.fe_physical, ext.fe_length);
+    Ok(if has_physical_block {
+        ext.fe_physical
+    } else {
+        0
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 fn real_inspect_extents(_path: &Path, logical_size: u64) -> io::Result<ExtentSummary> {
     Ok(ExtentSummary {
@@ -666,6 +747,11 @@ fn real_inspect_extents(_path: &Path, logical_size: u64) -> io::Result<ExtentSum
         shared_bytes: 0,
         extent_digest: None,
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn real_first_lba(_path: &Path, _logical_size: u64) -> io::Result<u64> {
+    Ok(0)
 }
 
 /// Opens `path` as a regular file without following symlinks (`O_NOFOLLOW` on Unix)

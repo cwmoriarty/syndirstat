@@ -861,17 +861,20 @@ fn run_xray_archive_dedupe(
             return Err("archive deduplication cancelled".to_string());
         }
         let path_str = f.path.to_string_lossy().into_owned();
-        if deep_stream
-            && let Some(database) = db
+        let required_depth = if deep_stream { max_nested_depth } else { 0 };
+        if let Some(database) = db
             && let Ok(Some(cached_rows)) = database.get_cached_archive_entries(
                 &path_str,
                 f.scan_size,
                 f.scan_mtime_sec,
                 f.scan_mtime_nsec,
             )
+            && cached_rows
+                .iter()
+                .all(|r| r.indexed_depth >= required_depth)
         {
             for row in cached_rows {
-                if row.depth <= max_nested_depth
+                if row.depth <= required_depth
                     && row.uncompressed_size >= params.min_size
                     && row.uncompressed_size > 0
                 {
@@ -963,8 +966,8 @@ fn run_xray_archive_dedupe(
             match outcome {
                 Ok((parsed, mut warnings)) => {
                     report.warnings.append(&mut warnings);
-                    if deep_stream
-                        && let Some(database) = db
+                    let indexed_depth_val = if deep_stream { max_nested_depth } else { 0 };
+                    if let Some(database) = db
                         && !parsed.is_empty()
                     {
                         let db_rows: Vec<ArchiveEntryRow> = parsed
@@ -979,6 +982,7 @@ fn run_xray_archive_dedupe(
                                 crc32: e.crc32,
                                 block_offset: e.block_offset,
                                 depth: e.depth,
+                                indexed_depth: indexed_depth_val,
                             })
                             .collect();
                         pending_archive_batches.push((path_str.clone(), db_rows));
@@ -4180,6 +4184,71 @@ mod tests {
             }),
             "expected memory/dictionary warning for oversized xz dict, got: {:?}",
             report.warnings
+        );
+    }
+
+    #[test]
+    fn archive_cache_reindexes_when_nested_depth_increases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        let media = dir.path().join("media");
+        fs::create_dir_all(&db_dir).unwrap();
+        fs::create_dir_all(&media).unwrap();
+        let db = Database::new_unchecked_for_test(&db_dir).unwrap();
+
+        let payload = vec![0x5Au8; 70_000];
+        let inner_zip_bytes = build_zip_bytes(&[("deep_photo.bin", &payload, false)], false);
+        let outer_zip_bytes = build_zip_bytes(&[("inner.zip", &inner_zip_bytes, false)], false);
+        fs::write(media.join("bundle.zip"), &outer_zip_bytes).unwrap();
+        fs::write(media.join("loose_photo.bin"), &payload).unwrap();
+
+        let scanner = Scanner::new(Arc::new(MockPlatform::default()));
+        let snap = scanner.scan_path(&media, ScanOptions::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // First pass: DeepStream with nested_depth = 0 caches depth-0 entries only.
+        let p0 = ArchiveDedupeParams {
+            archive_mode: ArchiveMode::DeepStream,
+            nested_depth: 0,
+            min_size: 65_536,
+            ..Default::default()
+        };
+        let r0 = find_archive_duplicates(
+            &cancel,
+            &snap,
+            &p0,
+            Some(&db),
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r0.groups_count, 0);
+
+        // Second pass: DeepStream with nested_depth = 2 MUST NOT use the depth-0 cache;
+        // it must re-index and discover the nested `inner.zip::deep_photo.bin` match!
+        let p2 = ArchiveDedupeParams {
+            archive_mode: ArchiveMode::DeepStream,
+            nested_depth: 2,
+            min_size: 65_536,
+            ..Default::default()
+        };
+        let r2 = find_archive_duplicates(
+            &cancel,
+            &snap,
+            &p2,
+            Some(&db),
+            &MockPlatform::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r2.groups_count, 1);
+        assert!(
+            r2.groups[0]
+                .items
+                .iter()
+                .any(|i| i.virtual_archive_entry && i.path.contains("deep_photo.bin")),
+            "expected nested entry match after depth increase, got: {:?}",
+            r2.groups[0].items
         );
     }
 }

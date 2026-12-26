@@ -25,8 +25,8 @@ else
     DEST_ROOT="${ROOT_DIR}"
 fi
 
-VERSION="3.1.0"
-SPK_VERSION="3.1.0-0001"
+VERSION="3.2.0"
+SPK_VERSION="3.2.0-0001"
 BASE_URL="https://cpan.zip"
 RELEASE_BASE="https://github.com/cwmoriarty/cwmoriarty/releases/download/v${VERSION}"
 

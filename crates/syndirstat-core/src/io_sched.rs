@@ -202,7 +202,7 @@ impl<'a> IoScheduler<'a> {
 
     fn run_rotational_pool<T, F>(
         &self,
-        pool_items: Vec<ScheduledFile>,
+        mut pool_items: Vec<ScheduledFile>,
         op: &F,
     ) -> Result<Vec<T>, Cancelled>
     where
@@ -210,16 +210,15 @@ impl<'a> IoScheduler<'a> {
     {
         LoadGovernor::apply_worker_priority();
 
+        // Pre-sort by inode/path before querying extents so inode metadata lookups are sequential on HDD.
+        pool_items.sort_by(|a, b| a.ino.cmp(&b.ino).then_with(|| a.path.cmp(&b.path)));
+
         let mut with_lba = Vec::with_capacity(pool_items.len());
         for item in pool_items {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(Cancelled);
             }
-            let first_lba = self
-                .platform
-                .inspect_extents(&item.path, item.size)
-                .map(|e| e.first_lba)
-                .unwrap_or(0);
+            let first_lba = self.platform.first_lba(&item.path, item.size).unwrap_or(0);
             with_lba.push((first_lba, item));
         }
 

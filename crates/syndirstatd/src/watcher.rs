@@ -30,13 +30,23 @@ fn resolve_canonical_for_invalidation(path: &Path) -> Option<PathBuf> {
     Some(canon_parent.join(file_name))
 }
 
-fn invalidate_event_paths(db: &Database, path: &Path, aliases: &[(PathBuf, PathBuf)]) {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+fn collect_event_candidates(
+    path: &Path,
+    aliases: &[(PathBuf, PathBuf)],
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut push_unique = |p: &Path| {
+        let s = p.to_string_lossy().into_owned();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    };
     let lexical = lexical_clean(path);
-    candidates.push(lexical.clone());
+    push_unique(&lexical);
     if let Some(canon) = resolve_canonical_for_invalidation(path) {
         if canon != lexical {
-            candidates.push(canon.clone());
+            push_unique(&canon);
         }
         for (canon_root, lex_root) in aliases {
             if let Ok(rel) = canon.strip_prefix(canon_root) {
@@ -45,9 +55,7 @@ fn invalidate_event_paths(db: &Database, path: &Path, aliases: &[(PathBuf, PathB
                 } else {
                     lex_root.join(rel)
                 };
-                if !candidates.contains(&mapped) {
-                    candidates.push(mapped);
-                }
+                push_unique(&mapped);
             }
         }
     }
@@ -58,20 +66,32 @@ fn invalidate_event_paths(db: &Database, path: &Path, aliases: &[(PathBuf, PathB
             } else {
                 canon_root.join(rel)
             };
-            if !candidates.contains(&mapped) {
-                candidates.push(mapped);
-            }
+            push_unique(&mapped);
         }
     }
-    for candidate in candidates {
-        let s = candidate.to_string_lossy();
-        let _ = db.invalidate_path_prefix(&s);
+}
+
+fn invalidate_event_paths_batch(db: &Database, paths: &[PathBuf], aliases: &[(PathBuf, PathBuf)]) {
+    let mut candidates = Vec::with_capacity(paths.len() * 2);
+    let mut seen = HashSet::with_capacity(paths.len() * 2);
+    for path in paths {
+        collect_event_candidates(path, aliases, &mut candidates, &mut seen);
     }
+    if !candidates.is_empty() {
+        let _ = db.invalidate_path_prefixes(&candidates);
+    }
+}
+
+#[cfg(test)]
+fn invalidate_event_paths(db: &Database, path: &Path, aliases: &[(PathBuf, PathBuf)]) {
+    invalidate_event_paths_batch(db, &[path.to_path_buf()], aliases);
 }
 
 impl FsWatcher {
     pub fn start(db: Arc<Database>) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+        const WATCHER_CHANNEL_CAP: usize = 4096;
+        const WATCHER_BATCH_MAX: usize = 128;
+        let (tx, mut rx) = mpsc::channel::<PathBuf>(WATCHER_CHANNEL_CAP);
         let aliases = Arc::new(Mutex::new(Vec::<(PathBuf, PathBuf)>::new()));
         let aliases_for_task = Arc::clone(&aliases);
 
@@ -85,7 +105,7 @@ impl FsWatcher {
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                 ) {
                     for path in event.paths {
-                        let _ = tx.send(path);
+                        let _ = tx.try_send(path);
                     }
                 }
             },
@@ -102,27 +122,45 @@ impl FsWatcher {
 
         tokio::spawn(async move {
             let mut recent: HashMap<PathBuf, Instant> = HashMap::new();
-            while let Some(path) = rx.recv().await {
+            let mut batch: Vec<PathBuf> = Vec::with_capacity(WATCHER_BATCH_MAX);
+            while let Some(first_path) = rx.recv().await {
+                batch.clear();
                 let now = Instant::now();
-                if recent
-                    .get(&path)
-                    .is_some_and(|prev| now.duration_since(*prev) < Duration::from_millis(200))
-                {
-                    continue;
+                let push_if_fresh =
+                    |p: PathBuf, recent: &mut HashMap<PathBuf, Instant>, out: &mut Vec<PathBuf>| {
+                        if recent.get(&p).is_some_and(|prev| {
+                            now.duration_since(*prev) < Duration::from_millis(200)
+                        }) {
+                            return;
+                        }
+                        recent.insert(p.clone(), now);
+                        out.push(p);
+                    };
+
+                push_if_fresh(first_path, &mut recent, &mut batch);
+                // Drain burst events into a single SQLite transaction instead of one commit per event.
+                while batch.len() < WATCHER_BATCH_MAX {
+                    match rx.try_recv() {
+                        Ok(next_path) => push_if_fresh(next_path, &mut recent, &mut batch),
+                        Err(_) => break,
+                    }
                 }
-                recent.insert(path.clone(), now);
                 if recent.len() > 2048 {
                     recent.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(5));
+                }
+                if batch.is_empty() {
+                    continue;
                 }
 
                 let db_ref = Arc::clone(&db);
                 let aliases_ref = Arc::clone(&aliases_for_task);
+                let paths_to_invalidate = std::mem::take(&mut batch);
                 let _ = tokio::task::spawn_blocking(move || {
                     let alias_snapshot = aliases_ref
                         .lock()
                         .expect("watcher aliases mutex poisoned")
                         .clone();
-                    invalidate_event_paths(&db_ref, &path, &alias_snapshot);
+                    invalidate_event_paths_batch(&db_ref, &paths_to_invalidate, &alias_snapshot);
                 })
                 .await;
             }

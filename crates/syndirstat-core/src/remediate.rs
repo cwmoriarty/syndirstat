@@ -277,11 +277,56 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
             }
             group.size = group.items[0].size;
             group.reclaimable_bytes = group.items.iter().skip(1).map(|i| i.size).sum();
+            group.physical_reclaimable_bytes = if group.already_reflinked {
+                0
+            } else {
+                group
+                    .items
+                    .iter()
+                    .skip(1)
+                    .map(|i| i.physical_non_shared.unwrap_or(i.size).min(i.size))
+                    .sum()
+            };
+        } else if !group.items.is_empty() && group.kind != DedupeGroupKind::ArchiveEntry {
+            let has_item_phys = group.items.iter().any(|i| i.physical_non_shared.is_some());
+            if has_item_phys {
+                group.physical_reclaimable_bytes = if group.already_reflinked {
+                    0
+                } else {
+                    group
+                        .items
+                        .iter()
+                        .skip(1)
+                        .map(|i| i.physical_non_shared.unwrap_or(i.size).min(i.size))
+                        .sum()
+                };
+            }
         }
     }
 
     if matches!(report.mode, DedupeMode::Image | DedupeMode::Video) && !report.groups.is_empty() {
         report.reclaimable_bytes = report.groups.iter().map(|g| g.reclaimable_bytes).sum();
+        report.physical_reclaimable_bytes = report
+            .groups
+            .iter()
+            .map(|g| g.physical_reclaimable_bytes)
+            .sum();
+    } else if report.mode == DedupeMode::Exact
+        && !report.groups.is_empty()
+        && report
+            .groups
+            .iter()
+            .all(|g| g.kind == DedupeGroupKind::File)
+        && report
+            .groups
+            .iter()
+            .any(|g| g.items.iter().any(|i| i.physical_non_shared.is_some()))
+    {
+        report.physical_reclaimable_bytes = report
+            .groups
+            .iter()
+            .map(|g| g.physical_reclaimable_bytes)
+            .sum();
     }
 }
 
@@ -2445,7 +2490,7 @@ fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), String> {
     })?;
 
     let copy_res = (|| -> io::Result<()> {
-        let mut reader = File::open(src)?;
+        let (mut reader, _meta) = crate::platform::open_regular_nofollow(src, false)?;
         let mut writer = File::create(&tmp_dest)?;
         let mut buf = vec![0u8; HASH_BUF_SIZE];
         let mut hasher = blake3::Hasher::new();
@@ -2465,6 +2510,7 @@ fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), String> {
             ));
         }
         fs::rename(&tmp_dest, dest)?;
+        sync_dir_best_effort(dest_parent);
         Ok(())
     })();
 
@@ -3992,5 +4038,74 @@ mod tests {
             fs::read(dest.join("sub/nested.bin")).unwrap(),
             b"nested-data"
         );
+    }
+
+    #[test]
+    fn apply_keep_policy_recomputes_physical_reclaimable_bytes_when_keeper_swaps() {
+        let mut item_big = DuplicateItem::new(
+            "/vol/archive/photo_big.jpg".to_string(),
+            "photo_big.jpg".to_string(),
+            20_000_000,
+            20_000_000,
+            100,
+            1,
+            10,
+            false,
+        );
+        item_big.width = Some(4000);
+        item_big.height = Some(3000);
+        item_big.physical_non_shared = Some(20_000_000);
+        item_big.is_keeper = true;
+
+        let mut item_small = DuplicateItem::new(
+            "/vol/preferred/photo_small.jpg".to_string(),
+            "photo_small.jpg".to_string(),
+            5_000_000,
+            5_000_000,
+            200,
+            1,
+            11,
+            false,
+        );
+        item_small.width = Some(1920);
+        item_small.height = Some(1080);
+        item_small.physical_non_shared = Some(2_000_000); // partially shared on Btrfs
+        item_small.is_keeper = false;
+
+        let mut report = DuplicateReport {
+            mode: DedupeMode::Image,
+            reclaimable_bytes: 5_000_000,
+            physical_reclaimable_bytes: 2_000_000,
+            groups: vec![DuplicateGroup {
+                id: "image:p_hash:abc".to_string(),
+                kind: DedupeGroupKind::Image,
+                hash: "abc".to_string(),
+                size: 20_000_000,
+                reclaimable_bytes: 5_000_000,
+                physical_reclaimable_bytes: 2_000_000,
+                already_reflinked: false,
+                items: vec![item_big, item_small],
+                mode: DedupeMode::Image,
+                similarity_pct: Some(98.0),
+                clip_offset_secs: None,
+            }],
+            ..Default::default()
+        };
+
+        // Prefer /vol/preferred -> swaps keeper to photo_small (5 MB), making photo_big (20 MB) reclaimable!
+        let policy = KeepPolicy {
+            preferred_roots: vec!["/vol/preferred".to_string()],
+            ..Default::default()
+        };
+        apply_keep_policy(&mut report, &policy);
+
+        assert_eq!(
+            report.groups[0].items[0].path,
+            "/vol/preferred/photo_small.jpg"
+        );
+        assert_eq!(report.groups[0].reclaimable_bytes, 20_000_000);
+        assert_eq!(report.groups[0].physical_reclaimable_bytes, 20_000_000);
+        assert_eq!(report.reclaimable_bytes, 20_000_000);
+        assert_eq!(report.physical_reclaimable_bytes, 20_000_000);
     }
 }

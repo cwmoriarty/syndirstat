@@ -604,6 +604,8 @@ pub struct ArchiveEntryRow {
     pub crc32: u32,
     pub block_offset: u64,
     pub depth: u8,
+    #[serde(default)]
+    pub indexed_depth: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -973,6 +975,8 @@ pub struct DuplicateItem {
     pub defect_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_offset_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_non_shared: Option<u64>,
 }
 
 impl DuplicateItem {

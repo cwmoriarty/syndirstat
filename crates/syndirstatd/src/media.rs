@@ -386,9 +386,19 @@ pub async fn handle_media_video_storyboard(
                 {
                     return Ok(cached);
                 }
-                let sb =
-                    syndirstat_core::video_dedupe::generate_video_storyboard(&canon, frames, None)
-                        .map_err(|err| (StatusCode::UNPROCESSABLE_ENTITY, err))?;
+                let cached_duration_ms = i64::try_from(mtime_ns).ok().and_then(|mt| {
+                    state_gen
+                        .db
+                        .get_cached_video_duration_ms(&canon_str, mt, size)
+                        .ok()
+                        .flatten()
+                });
+                let sb = syndirstat_core::video_dedupe::generate_video_storyboard(
+                    &canon,
+                    frames,
+                    cached_duration_ms,
+                )
+                .map_err(|err| (StatusCode::UNPROCESSABLE_ENTITY, err))?;
                 let _ = state_gen
                     .db
                     .put_cached_video_storyboard(&canon_str, mtime_ns, size, &sb);

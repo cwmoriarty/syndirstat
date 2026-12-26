@@ -13,7 +13,7 @@ REPO_ROOT="$(cd "${ROOT_DIR}/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 BUILD_BIN_DIR="${BUILD_DIR}/bin"
 PACKAGING_DIR="${ROOT_DIR}/packaging"
-VERSION="3.1.0"
+VERSION="3.2.0"
 
 if [ -d "${ROOT_DIR}/packages" ]; then
     PACKAGES_OUTPUT="${ROOT_DIR}/packages/syndirstat"

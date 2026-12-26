@@ -283,29 +283,45 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     setSelectedRightPath(candidates[0]?.path ?? '');
   }, [group?.id, candidates]);
 
+  // Reset left video state only when keeper changes
   useEffect(() => {
     setPlaying(false);
     setScrubberTime(0);
     setLeftLoadedDur(0);
-    setRightLoadedDur(0);
     setLeftError(false);
+    initialAlignedRef.current = false;
+  }, [keeper?.path]);
+
+  // Reset right video state only when right-hand candidate changes (keeps left keeper stream intact!)
+  useEffect(() => {
+    setPlaying(false);
+    setScrubberTime(0);
+    setRightLoadedDur(0);
     setRightError(false);
     initialAlignedRef.current = false;
-  }, [keeper?.path, rightItem?.path]);
+  }, [rightItem?.path]);
 
-  // Capture video element refs so cleanup always stops active streams on unmount or source switch
+  // Separate stream cleanup hooks per video element so switching the right-hand comparison
+  // video never strips `src` off the unchanged left-hand keeper video.
   useEffect(() => {
     const leftEl = leftVideoRef.current;
+    return () => {
+      if (!leftEl) return;
+      leftEl.pause();
+      leftEl.removeAttribute('src');
+      leftEl.load();
+    };
+  }, [group, keeper?.path]);
+
+  useEffect(() => {
     const rightEl = rightVideoRef.current;
     return () => {
-      for (const el of [leftEl, rightEl]) {
-        if (!el) continue;
-        el.pause();
-        el.removeAttribute('src');
-        el.load();
-      }
+      if (!rightEl) return;
+      rightEl.pause();
+      rightEl.removeAttribute('src');
+      rightEl.load();
     };
-  }, [group, keeper?.path, rightItem?.path]);
+  }, [group, rightItem?.path]);
 
   // Wait until both videos have loaded metadata before performing initial alignment seek
   useEffect(() => {

@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS archive_entries (
     crc32 INTEGER NOT NULL,
     block_offset INTEGER NOT NULL,
     depth INTEGER NOT NULL,
+    indexed_depth INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (archive_path, entry_path)
 );
 DROP INDEX IF EXISTS idx_archive_entries_path;
@@ -369,6 +370,14 @@ impl Database {
             if !schedule_cols.contains(col) {
                 conn.execute(&format!("ALTER TABLE schedules ADD COLUMN {col} {ty}"), [])?;
             }
+        }
+
+        let archive_cols = existing_table_columns(conn, "archive_entries")?;
+        if !archive_cols.contains("indexed_depth") {
+            conn.execute(
+                "ALTER TABLE archive_entries ADD COLUMN indexed_depth INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -798,6 +807,40 @@ impl Database {
         Ok(digest)
     }
 
+    pub fn get_cached_hashes_batch(
+        &self,
+        keys: &[(&str, u64, i64, u32)],
+        algo: &str,
+    ) -> Result<std::collections::HashMap<String, String>, DbError> {
+        let mut out = std::collections::HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT digest FROM file_hashes
+             WHERE path = ?1 AND algo = ?2 AND size = ?3 AND mtime_sec = ?4 AND mtime_nsec = ?5",
+        )?;
+        for &(path, size, mtime_sec, mtime_nsec) in keys {
+            if let Some(digest) = stmt
+                .query_row(
+                    params![
+                        path,
+                        algo,
+                        u64_to_i64(size),
+                        mtime_sec,
+                        i64::from(mtime_nsec)
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                out.insert(path.to_string(), digest);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn put_cached_hashes(&self, rows: &[CachedHashRow]) -> Result<(), DbError> {
         if rows.is_empty() {
             return Ok(());
@@ -839,7 +882,7 @@ impl Database {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let mut stmt = conn.prepare_cached(
             "SELECT archive_path, archive_size, archive_mtime_sec, archive_mtime_nsec,
-                    entry_path, uncompressed_size, crc32, block_offset, depth
+                    entry_path, uncompressed_size, crc32, block_offset, depth, indexed_depth
              FROM archive_entries
              WHERE archive_path = ?1
                AND archive_size = ?2
@@ -858,6 +901,7 @@ impl Database {
                 |row| {
                     let crc_raw: i64 = row.get(6)?;
                     let depth_raw: i64 = row.get(8)?;
+                    let indexed_depth_raw: i64 = row.get(9)?;
                     Ok(ArchiveEntryRow {
                         archive_path: row.get(0)?,
                         archive_size: i64_to_u64(row.get(1)?),
@@ -868,6 +912,7 @@ impl Database {
                         crc32: crc_raw.clamp(0, i64::from(u32::MAX)) as u32,
                         block_offset: i64_to_u64(row.get(7)?),
                         depth: depth_raw.clamp(0, i64::from(u8::MAX)) as u8,
+                        indexed_depth: indexed_depth_raw.clamp(0, i64::from(u8::MAX)) as u8,
                     })
                 },
             )?
@@ -903,8 +948,8 @@ impl Database {
             let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO archive_entries (
                     archive_path, archive_size, archive_mtime_sec, archive_mtime_nsec,
-                    entry_path, uncompressed_size, crc32, block_offset, depth
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    entry_path, uncompressed_size, crc32, block_offset, depth, indexed_depth
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(archive_path, entry_path) DO UPDATE SET
                      archive_size = excluded.archive_size,
                      archive_mtime_sec = excluded.archive_mtime_sec,
@@ -912,7 +957,8 @@ impl Database {
                      uncompressed_size = excluded.uncompressed_size,
                      crc32 = excluded.crc32,
                      block_offset = excluded.block_offset,
-                     depth = excluded.depth",
+                     depth = excluded.depth,
+                     indexed_depth = excluded.indexed_depth",
             )?;
             for &(archive_path, rows) in batches {
                 del_stmt.execute([archive_path])?;
@@ -927,6 +973,7 @@ impl Database {
                         i64::from(row.crc32),
                         u64_to_i64(row.block_offset),
                         i64::from(row.depth),
+                        i64::from(row.indexed_depth),
                     ])?;
                 }
             }
@@ -993,6 +1040,92 @@ impl Database {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn get_cached_media_signatures_batch(
+        &self,
+        keys: &[(&str, i64, u64)],
+        kind: &str,
+        hash_type: &str,
+        hash_bits: u16,
+    ) -> Result<std::collections::HashMap<String, MediaSignatureRow>, DbError> {
+        let mut out = std::collections::HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, mtime_ns, size, kind, hash_type, hash_bits, signature_blob,
+                    width, height, duration_ms, codec, bitrate, exif_fields,
+                    exif_timestamp, corrupt, corrupt_reason
+             FROM media_signatures
+             WHERE path = ?1 AND kind = ?2 AND hash_type = ?3 AND hash_bits = ?4
+               AND mtime_ns = ?5 AND size = ?6",
+        )?;
+        for &(path, mtime_ns, size) in keys {
+            if let Some(row) = stmt
+                .query_row(
+                    params![
+                        path,
+                        kind,
+                        hash_type,
+                        i64::from(hash_bits),
+                        mtime_ns,
+                        u64_to_i64(size),
+                    ],
+                    |row| {
+                        let hash_bits_raw: i64 = row.get(5)?;
+                        let width_raw: Option<i64> = row.get(7)?;
+                        let height_raw: Option<i64> = row.get(8)?;
+                        let duration_raw: Option<i64> = row.get(9)?;
+                        let bitrate_raw: Option<i64> = row.get(11)?;
+                        let exif_fields_raw: i64 = row.get(12)?;
+                        let corrupt_raw: i64 = row.get(14)?;
+                        Ok(MediaSignatureRow {
+                            path: row.get(0)?,
+                            mtime_ns: row.get(1)?,
+                            size: i64_to_u64(row.get(2)?),
+                            kind: row.get(3)?,
+                            hash_type: row.get(4)?,
+                            hash_bits: hash_bits_raw.clamp(0, i64::from(u16::MAX)) as u16,
+                            signature_blob: row.get(6)?,
+                            width: width_raw.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                            height: height_raw.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                            duration_ms: duration_raw.map(i64_to_u64),
+                            codec: row.get(10)?,
+                            bitrate: bitrate_raw.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                            exif_fields: exif_fields_raw.clamp(0, i64::from(u16::MAX)) as u16,
+                            exif_timestamp: row.get(13)?,
+                            corrupt: corrupt_raw != 0,
+                            corrupt_reason: row.get(15)?,
+                        })
+                    },
+                )
+                .optional()?
+            {
+                out.insert(path.to_string(), row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_cached_video_duration_ms(
+        &self,
+        path: &str,
+        mtime_ns: i64,
+        size: u64,
+    ) -> Result<Option<u64>, DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT duration_ms FROM media_signatures
+             WHERE path = ?1 AND kind = 'video' AND mtime_ns = ?2 AND size = ?3
+               AND duration_ms IS NOT NULL AND duration_ms > 0
+             LIMIT 1",
+        )?;
+        let dur: Option<i64> = stmt
+            .query_row(params![path, mtime_ns, u64_to_i64(size)], |row| row.get(0))
+            .optional()?;
+        Ok(dur.map(i64_to_u64))
     }
 
     pub fn put_cached_media_signature(&self, row: &MediaSignatureRow) -> Result<(), DbError> {
@@ -1119,39 +1252,53 @@ impl Database {
         if prefix.is_empty() {
             return Ok(0);
         }
-        let clean = if prefix.bytes().all(|b| b == b'/') {
-            "/"
-        } else {
-            prefix.trim_end_matches('/')
-        };
-        // Byte-range [clean + "/", clean + "0") covers children under clean without LIKE wildcard hazards
-        // because ASCII '/' (0x2F) immediately precedes '0' (0x30).
-        let (child_start, child_end) = if clean == "/" {
-            ("/".to_string(), "0".to_string())
-        } else {
-            (format!("{clean}/"), format!("{clean}0"))
-        };
+        self.invalidate_path_prefixes(&[prefix.to_string()])
+    }
 
+    pub fn invalidate_path_prefixes(&self, prefixes: &[String]) -> Result<u64, DbError> {
+        if prefixes.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction()?;
-        let deleted_hashes = tx.execute(
-            "DELETE FROM file_hashes WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-            params![clean, child_start, child_end],
-        )?;
-        let deleted_archives = tx.execute(
-            "DELETE FROM archive_entries WHERE archive_path = ?1 OR (archive_path >= ?2 AND archive_path < ?3)",
-            params![clean, child_start, child_end],
-        )?;
-        let deleted_media = tx.execute(
-            "DELETE FROM media_signatures WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-            params![clean, child_start, child_end],
-        )?;
-        let deleted_storyboards = tx.execute(
-            "DELETE FROM video_storyboards WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-            params![clean, child_start, child_end],
-        )?;
+        let mut total_deleted = 0usize;
+        {
+            let mut del_hashes = tx.prepare_cached(
+                "DELETE FROM file_hashes WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            let mut del_archives = tx.prepare_cached(
+                "DELETE FROM archive_entries WHERE archive_path = ?1 OR (archive_path >= ?2 AND archive_path < ?3)",
+            )?;
+            let mut del_media = tx.prepare_cached(
+                "DELETE FROM media_signatures WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            let mut del_storyboards = tx.prepare_cached(
+                "DELETE FROM video_storyboards WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            for prefix in prefixes {
+                if prefix.is_empty() {
+                    continue;
+                }
+                let clean = if prefix.bytes().all(|b| b == b'/') {
+                    "/"
+                } else {
+                    prefix.trim_end_matches('/')
+                };
+                // Byte-range [clean + "/", clean + "0") covers children under clean without LIKE wildcard hazards
+                // because ASCII '/' (0x2F) immediately precedes '0' (0x30).
+                let (child_start, child_end) = if clean == "/" {
+                    ("/".to_string(), "0".to_string())
+                } else {
+                    (format!("{clean}/"), format!("{clean}0"))
+                };
+                total_deleted += del_hashes.execute(params![clean, child_start, child_end])?;
+                total_deleted += del_archives.execute(params![clean, child_start, child_end])?;
+                total_deleted += del_media.execute(params![clean, child_start, child_end])?;
+                total_deleted += del_storyboards.execute(params![clean, child_start, child_end])?;
+            }
+        }
         tx.commit()?;
-        Ok((deleted_hashes + deleted_archives + deleted_media + deleted_storyboards) as u64)
+        Ok(total_deleted as u64)
     }
 
     pub fn append_journal(&self, entry: &JournalEntry) -> Result<i64, DbError> {
@@ -1892,6 +2039,7 @@ mod tests {
                 crc32: 0xDEAD_BEEF,
                 block_offset: 512,
                 depth: 0,
+                indexed_depth: 1,
             },
             ArchiveEntryRow {
                 archive_path: "/vol/a/backup.tar.gz".to_string(),
@@ -1903,6 +2051,7 @@ mod tests {
                 crc32: 0xCAFE_BABE,
                 block_offset: 4096,
                 depth: 1,
+                indexed_depth: 1,
             },
         ];
         db.put_cached_archive_entries("/vol/a/backup.tar.gz", &rows_a)
@@ -1918,6 +2067,7 @@ mod tests {
             crc32: 0x1234_5678,
             block_offset: 512,
             depth: 0,
+            indexed_depth: 0,
         }];
         db.put_cached_archive_entries("/vol/ab/other.tar.gz", &rows_ab)
             .unwrap();
@@ -2214,6 +2364,91 @@ mod tests {
             db.get_cached_video_storyboard("/vol/videos_other/b.mp4", mtime_other, 5_000_000, 5)
                 .unwrap(),
             Some(sb_other)
+        );
+    }
+
+    #[test]
+    fn batch_cache_lookups_duration_query_and_multi_prefix_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+
+        db.put_cached_hashes(&[
+            CachedHashRow {
+                path: "/vol/a/one.bin".into(),
+                size: 100,
+                mtime_sec: 10,
+                mtime_nsec: 1,
+                algo: "blake3".into(),
+                digest: "aaa".into(),
+            },
+            CachedHashRow {
+                path: "/vol/b/two.bin".into(),
+                size: 200,
+                mtime_sec: 20,
+                mtime_nsec: 2,
+                algo: "blake3".into(),
+                digest: "bbb".into(),
+            },
+        ])
+        .unwrap();
+
+        let hits = db
+            .get_cached_hashes_batch(
+                &[
+                    ("/vol/a/one.bin", 100, 10, 1),
+                    ("/vol/b/two.bin", 200, 20, 2),
+                    ("/vol/b/two.bin", 999, 20, 2),
+                ],
+                "blake3",
+            )
+            .unwrap();
+        assert_eq!(hits.get("/vol/a/one.bin").map(String::as_str), Some("aaa"));
+        assert_eq!(hits.get("/vol/b/two.bin").map(String::as_str), Some("bbb"));
+
+        db.put_cached_media_signature(&MediaSignatureRow {
+            path: "/vol/v/clip.mp4".into(),
+            mtime_ns: 123_456,
+            size: 5000,
+            kind: "video".into(),
+            hash_type: "dct3d_cut1".into(),
+            hash_bits: 64,
+            signature_blob: vec![1, 2, 3],
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: Some(42_500),
+            codec: Some("h264".into()),
+            bitrate: Some(4000),
+            exif_fields: 1,
+            exif_timestamp: None,
+            corrupt: false,
+            corrupt_reason: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.get_cached_video_duration_ms("/vol/v/clip.mp4", 123_456, 5000)
+                .unwrap(),
+            Some(42_500)
+        );
+
+        let cleared = db
+            .invalidate_path_prefixes(&["/vol/a".into(), "/vol/v/clip.mp4".into()])
+            .unwrap();
+        assert_eq!(cleared, 2);
+        assert!(
+            db.get_cached_hash("/vol/a/one.bin", 100, 10, 1, "blake3")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.get_cached_hash("/vol/b/two.bin", 200, 20, 2, "blake3")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            db.get_cached_video_duration_ms("/vol/v/clip.mp4", 123_456, 5000)
+                .unwrap(),
+            None
         );
     }
 }

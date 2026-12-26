@@ -239,7 +239,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   // Archive mode controls
   const [archMode, setArchMode] = useState<ArchiveMode>('header_crc_xray');
   const [archNestedDepth, setArchNestedDepth] = useState<number>(1);
-  const [archMaxRamInput, setArchMaxRamInput] = useState<string>('256');
+  const [archMaxRamInput, setArchMaxRamInput] = useState<string>('64');
 
   // Keep policy controls
   const [timePref, setTimePref] = useState<TimePref>('oldest');
@@ -381,7 +381,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
     const minClipRatioPct = parseClampedInt(vidMinClipRatioInput, 10, 1, 100);
     const audioSimPct = parseClampedInt(vidAudioSimInput, 80, 50, 100);
-    const maxArchiveRamMb = parseClampedInt(archMaxRamInput, 256, 64, 4096);
+    const maxArchiveRamMb = parseClampedInt(archMaxRamInput, 64, 16, 512);
     setVidMinClipRatioInput(String(minClipRatioPct));
     setVidAudioSimInput(String(audioSimPct));
     setArchMaxRamInput(String(maxArchiveRamMb));
@@ -1009,13 +1009,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 type="number"
                 className="dsm-input tabular"
                 aria-label="Maximum archive RAM in MB"
-                min={64}
-                max={4096}
-                step={64}
+                min={16}
+                max={512}
+                step={16}
                 value={archMaxRamInput}
                 onChange={(e) => setArchMaxRamInput(e.target.value)}
                 onBlur={() =>
-                  setArchMaxRamInput(String(parseClampedInt(archMaxRamInput, 256, 64, 4096)))
+                  setArchMaxRamInput(String(parseClampedInt(archMaxRamInput, 64, 16, 512)))
                 }
                 disabled={isScanning}
                 style={{ width: '82px' }}

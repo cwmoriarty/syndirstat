@@ -44,7 +44,7 @@ Open `http://<nas-ip>:8742`.
 ### Option 2: Community Package Source (`cpan.zip`)
 1. Open **Package Center** -> **Settings** -> **Package Sources** -> **Add**.
 2. Enter **Name**: `cpan.zip` and **Location**: `https://cpan.zip`.
-3. Switch to the **Community** tab and install **SynDirStat** (or manually upload `syn-dirstat-all-3.1.0.spk` from [https://cpan.zip](https://cpan.zip)).
+3. Switch to the **Community** tab and install **SynDirStat** (or manually upload `syn-dirstat-all-3.2.0.spk` from [https://cpan.zip](https://cpan.zip)).
 
 ---
 

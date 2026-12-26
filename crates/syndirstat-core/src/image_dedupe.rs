@@ -1,13 +1,11 @@
-use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "onnx")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use image::imageops::FilterType;
@@ -497,6 +495,8 @@ fn decode_signature_blob(
 }
 
 /// BK-Tree for discrete Hamming-distance perceptual hashes.
+/// Uses compact inline `Vec<(u32, usize)>` edge lists instead of per-node `HashMap`s
+/// for lower memory footprint and faster L1-cache traversal.
 pub struct BkTree {
     nodes: Vec<BkNode>,
 }
@@ -504,7 +504,7 @@ pub struct BkTree {
 struct BkNode {
     id: usize,
     hash: BitHash,
-    children: HashMap<u32, usize>,
+    children: Vec<(u32, usize)>,
 }
 
 impl Default for BkTree {
@@ -523,23 +523,23 @@ impl BkTree {
             self.nodes.push(BkNode {
                 id,
                 hash,
-                children: HashMap::new(),
+                children: Vec::new(),
             });
             return;
         }
         let mut cur = 0usize;
         loop {
             let d = self.nodes[cur].hash.hamming_distance(&hash);
-            if let Some(&next) = self.nodes[cur].children.get(&d) {
+            if let Some(&(_, next)) = self.nodes[cur].children.iter().find(|&&(ed, _)| ed == d) {
                 cur = next;
             } else {
                 let new_idx = self.nodes.len();
                 self.nodes.push(BkNode {
                     id,
                     hash,
-                    children: HashMap::new(),
+                    children: Vec::new(),
                 });
-                self.nodes[cur].children.insert(d, new_idx);
+                self.nodes[cur].children.push((d, new_idx));
                 break;
             }
         }
@@ -559,7 +559,7 @@ impl BkTree {
             }
             let min_child = d.saturating_sub(max_dist);
             let max_child = d.saturating_add(max_dist);
-            for (&edge_d, &child_idx) in &node.children {
+            for &(edge_d, child_idx) in &node.children {
                 if edge_d >= min_child && edge_d <= max_child {
                     stack.push(child_idx);
                 }
@@ -858,25 +858,40 @@ pub fn find_image_duplicates(
         ..Default::default()
     });
 
+    let skip_ssim = params.hash_type == ImageHashType::Cnn && onnx_embedder.is_some();
     let mut processed: Vec<ProcessedImage> = Vec::with_capacity(unique_images.len());
     let mut uncached_items: Vec<(ScheduledFile, ExpectedFileMeta, FileEntry, ImageCodecKind)> =
         Vec::new();
+
+    // Single-lock SQLite batch preload for warm-cache speed on large photo libraries.
+    let mut cached_map: HashMap<String, MediaSignatureRow> = if let Some(database) = db {
+        let owned_keys: Vec<(String, i64, u64)> = unique_images
+            .iter()
+            .map(|(f, _)| {
+                (
+                    f.path.to_string_lossy().into_owned(),
+                    combine_mtime_ns(f.scan_mtime_sec, f.scan_mtime_nsec),
+                    f.scan_size,
+                )
+            })
+            .collect();
+        let key_refs: Vec<(&str, i64, u64)> = owned_keys
+            .iter()
+            .map(|(p, m, s)| (p.as_str(), *m, *s))
+            .collect();
+        database
+            .get_cached_media_signatures_batch(&key_refs, "image", db_hash_type, effective_bits)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
 
     for (f, codec) in unique_images {
         if check_cancelled(cancel, "inspecting", 0, 0, 0, "", &on_progress) {
             return Err("image deduplication cancelled".to_string());
         }
         let path_str = f.path.to_string_lossy();
-        let mtime_ns = combine_mtime_ns(f.scan_mtime_sec, f.scan_mtime_nsec);
-        if let Some(database) = db
-            && let Ok(Some(cached)) = database.get_cached_media_signature(
-                &path_str,
-                mtime_ns,
-                f.scan_size,
-                "image",
-                db_hash_type,
-                effective_bits,
-            )
+        if let Some(cached) = cached_map.remove(path_str.as_ref())
             && !(params.flag_corrupt_jpeg
                 && codec == ImageCodecKind::Jpeg
                 && cached.corrupt_reason.is_none()
@@ -905,7 +920,7 @@ pub fn find_image_duplicates(
                     corrupt: cached.corrupt,
                     corrupt_reason: cached.corrupt_reason,
                     signature: Some(sig),
-                    thumb: Some(thumb),
+                    thumb: if skip_ssim { None } else { Some(thumb) },
                 });
                 continue;
             } else if cached.corrupt && cached.signature_blob.is_empty() {
@@ -1027,7 +1042,7 @@ pub fn find_image_duplicates(
 
         for outcome in outcomes {
             match outcome {
-                Ok(Some(proc_img)) => {
+                Ok(Some(mut proc_img)) => {
                     files_hashed += 1;
                     if let Some(database) = db {
                         let blob = match (&proc_img.signature, &proc_img.thumb) {
@@ -1065,6 +1080,9 @@ pub fn find_image_duplicates(
                             let _ = database.put_cached_media_signatures(&pending_db_rows);
                             pending_db_rows.clear();
                         }
+                    }
+                    if skip_ssim {
+                        proc_img.thumb = None;
                     }
                     processed.push(proc_img);
                 }
@@ -1141,7 +1159,20 @@ pub fn find_image_duplicates(
             let max_hamming =
                 (((100.0 - effective_sim) / 100.0) * f32::from(effective_bits)).round() as u32;
             let mut tree = BkTree::new();
-            for &idx in &hashable_indices {
+            for (step, &idx) in hashable_indices.iter().enumerate() {
+                if step.is_multiple_of(256)
+                    && check_cancelled(
+                        cancel,
+                        "matching",
+                        files_hashed as u64,
+                        files_hashed as u64,
+                        bytes_hashed,
+                        &last_pool_mode,
+                        &on_progress,
+                    )
+                {
+                    return Err("image deduplication cancelled".to_string());
+                }
                 if let Some(ParsedSignature::Bit(ref bh)) = processed[idx].signature {
                     let hits = tree.query(bh, max_hamming);
                     for (other_idx, dist) in hits {
@@ -1180,7 +1211,20 @@ pub fn find_image_duplicates(
                 }
             };
             let vp = VpTree::build(vp_items, &haar_dist);
-            for &idx in &haar_indices {
+            for (step, &idx) in haar_indices.iter().enumerate() {
+                if step.is_multiple_of(128)
+                    && check_cancelled(
+                        cancel,
+                        "matching",
+                        files_hashed as u64,
+                        files_hashed as u64,
+                        bytes_hashed,
+                        &last_pool_mode,
+                        &on_progress,
+                    )
+                {
+                    return Err("image deduplication cancelled".to_string());
+                }
                 let hits = vp.query(&idx, max_dist, &haar_dist);
                 for (other_idx, dist) in hits {
                     if idx < other_idx
@@ -1195,39 +1239,84 @@ pub fn find_image_duplicates(
             }
         }
         ImageHashType::Cnn => {
-            let skip_ssim = onnx_embedder.is_some();
             let min_cos = (effective_sim / 100.0).clamp(0.0, 1.0);
-            let max_euclid = (2.0 * (1.0 - min_cos)).max(0.0).sqrt();
             let cnn_indices: Vec<usize> = hashable_indices
                 .iter()
                 .copied()
                 .filter(|&idx| matches!(processed[idx].signature, Some(ParsedSignature::Cnn(_))))
                 .collect();
-            let vp_items: Vec<(usize, usize)> = cnn_indices.iter().map(|&idx| (idx, idx)).collect();
-            let cnn_dist = |a: &usize, b: &usize| -> f32 {
-                match (&processed[*a].signature, &processed[*b].signature) {
-                    (Some(ParsedSignature::Cnn(va)), Some(ParsedSignature::Cnn(vb))) => {
-                        l2_distance(va, vb)
-                    }
-                    _ => f32::INFINITY,
-                }
-            };
-            let vp = VpTree::build(vp_items, &cnn_dist);
-            for &idx in &cnn_indices {
-                let hits = vp.query(&idx, max_euclid, &cnn_dist);
-                for (other_idx, dist) in hits {
-                    if idx < other_idx
-                        && uf.find(idx) != uf.find(other_idx)
-                        && (skip_ssim
-                            || verify_thumbnail_pair(
-                                &processed[idx],
-                                &processed[other_idx],
-                                min_ssim,
-                            ))
+
+            // Pack unit-normalized embeddings into a flat contiguous matrix + 4-block Cauchy-Schwarz
+            // upper-bound norms for zero-false-negative pruning and auto-vectorized FMA dot products.
+            let n = cnn_indices.len();
+            let dim = cnn_indices
+                .first()
+                .and_then(|&idx| match &processed[idx].signature {
+                    Some(ParsedSignature::Cnn(v)) => Some(v.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+
+            if n >= 2 && dim > 0 {
+                let mut flat = Vec::with_capacity(n * dim);
+                let mut block_norms = Vec::with_capacity(n);
+                let mut valid_indices = Vec::with_capacity(n);
+                for &idx in &cnn_indices {
+                    if let Some(ParsedSignature::Cnn(ref v)) = processed[idx].signature
+                        && v.len() == dim
                     {
-                        let cos_sim = (1.0 - (dist * dist) / 2.0).clamp(0.0, 1.0);
-                        pair_sims.insert((idx, other_idx), cos_sim * 100.0);
-                        uf.union(idx, other_idx);
+                        valid_indices.push(idx);
+                        flat.extend_from_slice(v);
+                        block_norms.push(compute_4block_norms(v));
+                    }
+                }
+
+                let vn = valid_indices.len();
+                for i in 0..vn {
+                    if i.is_multiple_of(64)
+                        && check_cancelled(
+                            cancel,
+                            "matching",
+                            files_hashed as u64,
+                            files_hashed as u64,
+                            bytes_hashed,
+                            &last_pool_mode,
+                            &on_progress,
+                        )
+                    {
+                        return Err("image deduplication cancelled".to_string());
+                    }
+                    let idx_i = valid_indices[i];
+                    let vec_i = &flat[i * dim..(i + 1) * dim];
+                    let bn_i = block_norms[i];
+                    for j in (i + 1)..vn {
+                        let idx_j = valid_indices[j];
+                        if uf.find(idx_i) == uf.find(idx_j) {
+                            continue;
+                        }
+                        // Exact Cauchy-Schwarz upper bound across 4 quadrants:
+                        // dot(a, b) <= sum_k ||a_k||_2 * ||b_k||_2.
+                        let bn_j = block_norms[j];
+                        let upper = bn_i[0] * bn_j[0]
+                            + bn_i[1] * bn_j[1]
+                            + bn_i[2] * bn_j[2]
+                            + bn_i[3] * bn_j[3];
+                        if upper + 1e-4 < min_cos {
+                            continue;
+                        }
+                        let vec_j = &flat[j * dim..(j + 1) * dim];
+                        let cos_sim = dot_product_fast(vec_i, vec_j).clamp(0.0, 1.0);
+                        if cos_sim >= min_cos
+                            && (skip_ssim
+                                || verify_thumbnail_pair(
+                                    &processed[idx_i],
+                                    &processed[idx_j],
+                                    min_ssim,
+                                ))
+                        {
+                            pair_sims.insert(ordered_pair(idx_i, idx_j), cos_sim * 100.0);
+                            uf.union(idx_i, idx_j);
+                        }
                     }
                 }
             }
@@ -1241,6 +1330,7 @@ pub fn find_image_duplicates(
     components.retain(|_, members| members.len() >= 2);
 
     let mut extent_cache: HashMap<PathBuf, ExtentSummary> = HashMap::new();
+    let mut used_group_ids: HashSet<String> = HashSet::with_capacity(components.len());
     let mut groups: Vec<DuplicateGroup> = Vec::with_capacity(components.len());
 
     for (_, mut members) in components {
@@ -1294,6 +1384,9 @@ pub fn find_image_duplicates(
                     exif_fields: p.exif_fields,
                     corrupt: p.corrupt,
                     defect_reason: p.corrupt_reason.clone(),
+                    physical_non_shared: Some(
+                        ext_summary.physical_non_shared.min(p.file.scan_size),
+                    ),
                     ..Default::default()
                 }
             })
@@ -1305,8 +1398,22 @@ pub fn find_image_duplicates(
             .map(ParsedSignature::short_hex)
             .unwrap_or_else(|| "0000000000000000".to_string());
 
+        let base_id = format!("image:{}:{}", params.hash_type.as_str(), sig_hex);
+        let group_id = if used_group_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base_id}-{suffix}");
+                if used_group_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+
         groups.push(DuplicateGroup {
-            id: format!("image:{}:{}", params.hash_type.as_str(), sig_hex),
+            id: group_id,
             kind: DedupeGroupKind::Image,
             hash: sig_hex,
             size: 0,
@@ -1464,13 +1571,8 @@ fn read_and_fingerprint_image(
         }));
     };
 
-    if exif_info.orientation > 1 {
-        img = apply_exif_orientation(img, exif_info.orientation);
-    }
-
-    let width = img.width();
-    let height = img.height();
-
+    // Inspect 8x8 JPEG MCU boundaries BEFORE applying EXIF orientation so non-mod-8
+    // rotations/flips cannot shift the native JPEG block grid off `x % 8 == 0`.
     if flag_corrupt_jpeg
         && codec == ImageCodecKind::Jpeg
         && !corrupt
@@ -1479,6 +1581,13 @@ fn read_and_fingerprint_image(
         corrupt = true;
         corrupt_reason = Some("extreme JPEG blockiness".to_string());
     }
+
+    if exif_info.orientation > 1 {
+        img = apply_exif_orientation(img, exif_info.orientation);
+    }
+
+    let width = img.width();
+    let height = img.height();
 
     let thumb_img = img
         .resize_exact(THUMB_SIZE as u32, THUMB_SIZE as u32, FilterType::Lanczos3)
@@ -1499,7 +1608,7 @@ fn read_and_fingerprint_image(
         exif_timestamp: exif_info.timestamp,
         corrupt,
         corrupt_reason,
-        signature: Some(signature),
+        signature,
         thumb: Some(thumb),
     }))
 }
@@ -1574,29 +1683,121 @@ fn decode_image_with_fallback(
 }
 
 fn has_extreme_jpeg_blockiness(img: &DynamicImage) -> bool {
-    if img.width() < 32 || img.height() < 32 {
+    let full_w = img.width() as usize;
+    let full_h = img.height() as usize;
+    if full_w < 32 || full_h < 32 {
         return false;
     }
-    let gray = img.to_luma8();
-    let w = gray.width() as usize;
-    let h = gray.height() as usize;
-    let raw = gray.as_raw();
+
+    // Sample up to an 8-aligned 1024x1024 centered window directly from the decoded pixel
+    // buffer with zero heap allocation (avoids 48 MB `to_luma8()` clones on 48 MP photos).
+    const MAX_WINDOW: usize = 1024;
+    let x0 = ((full_w.saturating_sub(MAX_WINDOW)) / 2) & !7;
+    let y0 = ((full_h.saturating_sub(MAX_WINDOW)) / 2) & !7;
+    let x1 = (x0 + MAX_WINDOW).min(full_w);
+    let y1 = (y0 + MAX_WINDOW).min(full_h);
 
     let mut boundary_sum = 0u64;
     let mut boundary_cnt = 0u64;
     let mut interior_sum = 0u64;
     let mut interior_cnt = 0u64;
 
-    for y in 0..h {
-        let row = &raw[y * w..(y + 1) * w];
-        for x in 1..w {
-            let diff = (i32::from(row[x]) - i32::from(row[x - 1])).unsigned_abs() as u64;
-            if x % 8 == 0 {
-                boundary_sum += diff;
-                boundary_cnt += 1;
-            } else {
-                interior_sum += diff;
-                interior_cnt += 1;
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            let raw = rgb.as_raw();
+            for y in y0..y1 {
+                let row = &raw[(y * full_w) * 3..((y + 1) * full_w) * 3];
+                let p0 = x0 * 3;
+                let mut prev = (77 * i32::from(row[p0])
+                    + 150 * i32::from(row[p0 + 1])
+                    + 29 * i32::from(row[p0 + 2]))
+                    >> 8;
+                for x in (x0 + 1)..x1 {
+                    let p = x * 3;
+                    let cur = (77 * i32::from(row[p])
+                        + 150 * i32::from(row[p + 1])
+                        + 29 * i32::from(row[p + 2]))
+                        >> 8;
+                    let diff = (cur - prev).unsigned_abs() as u64;
+                    prev = cur;
+                    if x.is_multiple_of(8) {
+                        boundary_sum += diff;
+                        boundary_cnt += 1;
+                    } else {
+                        interior_sum += diff;
+                        interior_cnt += 1;
+                    }
+                }
+            }
+        }
+        DynamicImage::ImageLuma8(gray) => {
+            let raw = gray.as_raw();
+            for y in y0..y1 {
+                let row = &raw[y * full_w..(y + 1) * full_w];
+                let mut prev = i32::from(row[x0]);
+                for (x, &px) in row.iter().enumerate().take(x1).skip(x0 + 1) {
+                    let cur = i32::from(px);
+                    let diff = (cur - prev).unsigned_abs() as u64;
+                    prev = cur;
+                    if x.is_multiple_of(8) {
+                        boundary_sum += diff;
+                        boundary_cnt += 1;
+                    } else {
+                        interior_sum += diff;
+                        interior_cnt += 1;
+                    }
+                }
+            }
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            let raw = rgba.as_raw();
+            for y in y0..y1 {
+                let row = &raw[(y * full_w) * 4..((y + 1) * full_w) * 4];
+                let p0 = x0 * 4;
+                let mut prev = (77 * i32::from(row[p0])
+                    + 150 * i32::from(row[p0 + 1])
+                    + 29 * i32::from(row[p0 + 2]))
+                    >> 8;
+                for x in (x0 + 1)..x1 {
+                    let p = x * 4;
+                    let cur = (77 * i32::from(row[p])
+                        + 150 * i32::from(row[p + 1])
+                        + 29 * i32::from(row[p + 2]))
+                        >> 8;
+                    let diff = (cur - prev).unsigned_abs() as u64;
+                    prev = cur;
+                    if x.is_multiple_of(8) {
+                        boundary_sum += diff;
+                        boundary_cnt += 1;
+                    } else {
+                        interior_sum += diff;
+                        interior_cnt += 1;
+                    }
+                }
+            }
+        }
+        _ => {
+            let cropped = img
+                .crop_imm(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+                .to_luma8();
+            let cw = cropped.width() as usize;
+            let ch = cropped.height() as usize;
+            let raw = cropped.as_raw();
+            for y in 0..ch {
+                let row = &raw[y * cw..(y + 1) * cw];
+                let mut prev = i32::from(row[0]);
+                for (x, &px) in row.iter().enumerate().take(cw).skip(1) {
+                    let cur = i32::from(px);
+                    let diff = (cur - prev).unsigned_abs() as u64;
+                    prev = cur;
+                    if (x0 + x).is_multiple_of(8) {
+                        boundary_sum += diff;
+                        boundary_cnt += 1;
+                    } else {
+                        interior_sum += diff;
+                        interior_cnt += 1;
+                    }
+                }
             }
         }
     }
@@ -1743,75 +1944,82 @@ fn compute_image_signature(
     hash_type: ImageHashType,
     hash_bits: u16,
     onnx_embedder: Option<&OnnxEmbedder>,
-) -> ParsedSignature {
+) -> Option<ParsedSignature> {
     match hash_type {
-        ImageHashType::PHash => ParsedSignature::Bit(compute_phash(thumb_luma32, hash_bits)),
-        ImageHashType::DHash => ParsedSignature::Bit(compute_dhash(img, hash_bits)),
-        ImageHashType::WHash => ParsedSignature::Bit(compute_whash(img, hash_bits)),
-        ImageHashType::Haar => ParsedSignature::Haar(Box::new(compute_haar_signature(img))),
+        ImageHashType::PHash => Some(ParsedSignature::Bit(compute_phash(thumb_luma32, hash_bits))),
+        ImageHashType::DHash => Some(ParsedSignature::Bit(compute_dhash(img, hash_bits))),
+        ImageHashType::WHash => Some(ParsedSignature::Bit(compute_whash(img, hash_bits))),
+        ImageHashType::Haar => Some(ParsedSignature::Haar(Box::new(compute_haar_signature(img)))),
         ImageHashType::Cnn => {
-            if let Some(embedder) = onnx_embedder
-                && let Some(vec) = embedder.embed(img)
-            {
-                return ParsedSignature::Cnn(vec);
+            if let Some(embedder) = onnx_embedder {
+                // Never poison the "cnn_onnx" (1024-D) namespace with 128-D fallback vectors.
+                embedder.embed(img).map(ParsedSignature::Cnn)
+            } else {
+                Some(ParsedSignature::Cnn(compute_cnn_embedding(img)))
             }
-            ParsedSignature::Cnn(compute_cnn_embedding(img))
         }
     }
 }
 
-fn compute_phash(thumb_luma32: &[u8; THUMB_BYTES], bits: u16) -> BitHash {
-    const N: usize = 32;
-    let mut matrix = [[0.0f64; N]; N];
-    for (y, row) in matrix.iter_mut().enumerate() {
-        for (x, slot) in row.iter_mut().enumerate() {
-            *slot = f64::from(thumb_luma32[y * N + x]);
-        }
-    }
-
-    // Separable 2D Type-II DCT.
-    let mut row_dct = [[0.0f64; N]; N];
-    for (y, src_row) in matrix.iter().enumerate() {
-        for (u, dst_slot) in row_dct[y].iter_mut().enumerate() {
-            let mut sum = 0.0f64;
-            for (x, &px) in src_row.iter().enumerate() {
-                let angle =
-                    std::f64::consts::PI * (u as f64) * (2.0 * (x as f64) + 1.0) / (2.0 * N as f64);
-                sum += px * angle.cos();
-            }
+fn dct32_lut() -> &'static [[f64; 32]; 16] {
+    static LUT: OnceLock<[[f64; 32]; 16]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        const N: usize = 32;
+        let mut table = [[0.0f64; N]; 16];
+        for (u, row) in table.iter_mut().enumerate() {
             let alpha = if u == 0 {
                 (1.0 / N as f64).sqrt()
             } else {
                 (2.0 / N as f64).sqrt()
             };
-            *dst_slot = alpha * sum;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let angle =
+                    std::f64::consts::PI * (u as f64) * (2.0 * (x as f64) + 1.0) / (2.0 * N as f64);
+                *slot = alpha * angle.cos();
+            }
+        }
+        table
+    })
+}
+
+fn compute_phash(thumb_luma32: &[u8; THUMB_BYTES], bits: u16) -> BitHash {
+    const N: usize = 32;
+    let side = if bits <= 64 { 8 } else { 16 };
+    let lut = dct32_lut();
+
+    // Separable 2D Type-II DCT restricted strictly to the low-frequency `side x side` block
+    // using the precomputed static cosine+alpha LUT (0 trig calls per image).
+    let mut row_dct = [[0.0f64; 16]; N];
+    for (y, dst_row) in row_dct.iter_mut().enumerate() {
+        let px_row = &thumb_luma32[y * N..(y + 1) * N];
+        for (u, dst_slot) in dst_row.iter_mut().enumerate().take(side) {
+            let basis = &lut[u];
+            let mut sum = 0.0f64;
+            for x in 0..N {
+                sum += f64::from(px_row[x]) * basis[x];
+            }
+            *dst_slot = sum;
         }
     }
 
-    let side = if bits <= 64 { 8 } else { 16 };
-    let mut dct = vec![0.0f64; side * side];
+    let mut dct = [0.0f64; 256];
+    let dct_len = side * side;
     for v in 0..side {
-        let alpha_v = if v == 0 {
-            (1.0 / N as f64).sqrt()
-        } else {
-            (2.0 / N as f64).sqrt()
-        };
+        let basis_v = &lut[v];
         for u in 0..side {
             let mut sum = 0.0f64;
-            for (y, dct_row) in row_dct.iter().enumerate() {
-                let angle =
-                    std::f64::consts::PI * (v as f64) * (2.0 * (y as f64) + 1.0) / (2.0 * N as f64);
-                sum += dct_row[u] * angle.cos();
+            for y in 0..N {
+                sum += row_dct[y][u] * basis_v[y];
             }
-            dct[v * side + u] = alpha_v * sum;
+            dct[v * side + u] = sum;
         }
     }
 
     // Exclude DC component (0, 0) from median so brightness shifts do not skew the hash.
-    let mut ac_values: Vec<f64> = dct.iter().skip(1).copied().collect();
+    let mut ac_values: Vec<f64> = dct[1..dct_len].to_vec();
     let med = median_f64(&mut ac_values);
     let mut hash = BitHash::new(bits);
-    for (idx, &val) in dct.iter().enumerate().skip(1) {
+    for (idx, &val) in dct[..dct_len].iter().enumerate().skip(1) {
         if val > med {
             hash.set_bit(idx);
         }
@@ -2123,6 +2331,7 @@ fn region_hog8(
     bins
 }
 
+#[cfg(test)]
 #[allow(clippy::ptr_arg)]
 fn l2_distance(a: &Vec<f32>, b: &Vec<f32>) -> f32 {
     if a.len() != b.len() {
@@ -2136,6 +2345,35 @@ fn l2_distance(a: &Vec<f32>, b: &Vec<f32>) -> f32 {
         })
         .sum::<f32>()
         .sqrt()
+}
+
+fn compute_4block_norms(v: &[f32]) -> [f32; 4] {
+    let len = v.len();
+    let q1 = len / 4;
+    let q2 = len / 2;
+    let q3 = (3 * len) / 4;
+    let s0: f32 = v[..q1].iter().map(|&x| x * x).sum();
+    let s1: f32 = v[q1..q2].iter().map(|&x| x * x).sum();
+    let s2: f32 = v[q2..q3].iter().map(|&x| x * x).sum();
+    let s3: f32 = v[q3..].iter().map(|&x| x * x).sum();
+    [s0.sqrt(), s1.sqrt(), s2.sqrt(), s3.sqrt()]
+}
+
+#[inline]
+fn dot_product_fast(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for k in 0..8 {
+            acc[k] += ac[k] * bc[k];
+        }
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += x * y;
+    }
+    sum
 }
 
 fn min_ssim_for_threshold(sim_pct: f32) -> f32 {
@@ -2836,5 +3074,112 @@ mod tests {
         .unwrap();
         assert_eq!(r2.files_hashed, 0);
         assert_eq!(r2.groups.len(), 1);
+    }
+
+    #[test]
+    fn phash_lut_matches_reference_dct_and_4block_cauchy_schwarz_is_exact() {
+        let img = generate_landscape_photo(128, 96);
+        let luma = img.resize_exact(32, 32, FilterType::Lanczos3).to_luma8();
+        let mut thumb = [0u8; THUMB_BYTES];
+        thumb.copy_from_slice(luma.as_raw());
+
+        // Compare LUT pHash against naive O(N^2) cos() reference for both 64-bit and 256-bit.
+        for bits in [64u16, 256u16] {
+            let side = if bits <= 64 { 8 } else { 16 };
+            let mut ref_row = [[0.0f64; 32]; 32];
+            for (y, ref_row_y) in ref_row.iter_mut().enumerate() {
+                for (u, slot) in ref_row_y.iter_mut().enumerate().take(side) {
+                    let mut sum = 0.0f64;
+                    for x in 0..32 {
+                        let angle =
+                            std::f64::consts::PI * (u as f64) * (2.0 * (x as f64) + 1.0) / 64.0;
+                        sum += f64::from(thumb[y * 32 + x]) * angle.cos();
+                    }
+                    let alpha = if u == 0 {
+                        (1.0 / 32.0f64).sqrt()
+                    } else {
+                        (2.0 / 32.0f64).sqrt()
+                    };
+                    *slot = alpha * sum;
+                }
+            }
+            let mut ref_dct = vec![0.0f64; side * side];
+            for v in 0..side {
+                let alpha_v = if v == 0 {
+                    (1.0 / 32.0f64).sqrt()
+                } else {
+                    (2.0 / 32.0f64).sqrt()
+                };
+                for u in 0..side {
+                    let mut sum = 0.0f64;
+                    for (y, ref_row_y) in ref_row.iter().enumerate() {
+                        let angle =
+                            std::f64::consts::PI * (v as f64) * (2.0 * (y as f64) + 1.0) / 64.0;
+                        sum += ref_row_y[u] * angle.cos();
+                    }
+                    ref_dct[v * side + u] = alpha_v * sum;
+                }
+            }
+            let mut ac: Vec<f64> = ref_dct.iter().skip(1).copied().collect();
+            let med = median_f64(&mut ac);
+            let mut expected = BitHash::new(bits);
+            for (idx, &val) in ref_dct.iter().enumerate().skip(1) {
+                if val > med {
+                    expected.set_bit(idx);
+                }
+            }
+            let fast = compute_phash(&thumb, bits);
+            assert_eq!(fast, expected, "LUT pHash diverged for bits={bits}");
+        }
+
+        // Verify 4-block Cauchy-Schwarz upper bound is ALWAYS >= true dot product for 1024-D unit vectors.
+        let mut a = vec![0.0f32; 1024];
+        let mut b = vec![0.0f32; 1024];
+        for i in 0..1024 {
+            a[i] = ((i * 37 % 101) as f32 - 50.0) / 50.0;
+            b[i] = ((i * 53 % 97) as f32 - 48.0) / 48.0;
+        }
+        let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut a {
+            *x /= na;
+        }
+        for x in &mut b {
+            *x /= nb;
+        }
+        let exact_dot = dot_product_fast(&a, &b);
+        let naive_dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+        assert!((exact_dot - naive_dot).abs() < 1e-5);
+        let bna = compute_4block_norms(&a);
+        let bnb = compute_4block_norms(&b);
+        let upper = bna[0] * bnb[0] + bna[1] * bnb[1] + bna[2] * bnb[2] + bna[3] * bnb[3];
+        assert!(upper + 1e-5 >= exact_dot);
+    }
+
+    #[test]
+    fn zero_alloc_jpeg_blockiness_flags_blocky_rgb_and_passes_smooth_photo() {
+        // Construct a synthetic blocky RGB image with sharp 8-pixel tile jumps and flat interiors.
+        let blocky = DynamicImage::ImageRgb8(ImageBuffer::from_fn(96, 64, |x, _y| {
+            let block = (x / 8) % 2;
+            let v = if block == 0 { 24u8 } else { 220u8 };
+            Rgb([v, v, v])
+        }));
+        // Add slight interior noise (diff ~2) so interior_avg >= 1.0 as real JPEGs have.
+        let mut blocky_rgb = blocky.to_rgb8();
+        for y in 0..64 {
+            for x in 0..96 {
+                let p = blocky_rgb.get_pixel_mut(x, y);
+                let jitter = if (x + y) % 2 == 0 { 2u8 } else { 0u8 };
+                p.0[0] = p.0[0].saturating_add(jitter);
+                p.0[1] = p.0[1].saturating_add(jitter);
+                p.0[2] = p.0[2].saturating_add(jitter);
+            }
+        }
+        assert!(has_extreme_jpeg_blockiness(&DynamicImage::ImageRgb8(
+            blocky_rgb
+        )));
+
+        let smooth = generate_landscape_photo(128, 96);
+        assert!(!has_extreme_jpeg_blockiness(&smooth));
     }
 }

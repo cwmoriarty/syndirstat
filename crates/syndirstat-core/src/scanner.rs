@@ -228,10 +228,18 @@ impl Scanner {
         let mounts = self.platform.mount_points();
         let excluder = ExcludeMatcher::compile(&opts.exclude_patterns);
 
-        let num_workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(4, 8);
+        let is_rotational = self
+            .platform
+            .pool_for_dev(root_dev, &abs_path)
+            .is_rotational;
+        let num_workers = if is_rotational {
+            2
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(4, 8)
+        };
 
         let mut worker_arenas: Vec<WorkerArena> =
             (0..num_workers).map(|_| WorkerArena::default()).collect();
@@ -275,7 +283,8 @@ impl Scanner {
             in_dsm_or_bloat: root_in_dsm,
         });
 
-        let seen_inodes: Mutex<HashSet<(u64, u64)>> = Mutex::new(HashSet::new());
+        let seen_inodes: [Mutex<HashSet<(u64, u64)>>; 16] =
+            std::array::from_fn(|_| Mutex::new(HashSet::new()));
         let hardlink_saved_bytes = AtomicU64::new(0);
         let stale_cutoff = if opts.stale_access_days > 0 {
             Some(now_unix_secs().saturating_sub(i64::from(opts.stale_access_days) * 86_400))
@@ -621,7 +630,7 @@ struct TraverseCtx<'a> {
     mounts: &'a HashSet<PathBuf>,
     excluder: &'a ExcludeMatcher,
     cancel_flag: &'a AtomicBool,
-    seen_inodes: &'a Mutex<HashSet<(u64, u64)>>,
+    seen_inodes: &'a [Mutex<HashSet<(u64, u64)>>; 16],
     hardlink_saved_bytes: &'a AtomicU64,
     stale_cutoff: Option<i64>,
     scanner: &'a Scanner,
@@ -1581,10 +1590,11 @@ fn compute_allocated(
     dev: u64,
     ino: u64,
     logical_size: u64,
-    seen_inodes: &Mutex<HashSet<(u64, u64)>>,
+    seen_inodes: &[Mutex<HashSet<(u64, u64)>>; 16],
 ) -> (u64, bool) {
     if meta_nlink(meta) > 1 {
-        let mut guard = seen_inodes.lock().expect("inode lock poisoned");
+        let stripe = ((ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ dev) as usize) & 15;
+        let mut guard = seen_inodes[stripe].lock().expect("inode lock poisoned");
         let is_new = guard.insert((dev, ino));
         drop(guard);
         if !is_new {

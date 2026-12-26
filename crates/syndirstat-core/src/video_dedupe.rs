@@ -34,7 +34,6 @@ const SLICE_BYTES: usize = SLICE_SIDE * SLICE_SIDE;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_RAWVIDEO_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PCM_BYTES: usize = 32 * 1024 * 1024;
-const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_DECODE_TIMEOUT: Duration = Duration::from_secs(45);
 
 const STORYBOARD_TILE_WIDTH: u32 = 160;
@@ -356,35 +355,49 @@ fn generate_video_storyboard_with_ffmpeg(
 
     let file_uri = canonical_file_uri(path);
     let cancel = AtomicBool::new(false);
+    let deadline = Instant::now() + STORYBOARD_TIMEOUT;
 
-    let probe_args = [
-        OsStr::new("-hide_banner"),
-        OsStr::new("-nostdin"),
-        OsStr::new("-protocol_whitelist"),
-        OsStr::new("file"),
-        OsStr::new("-i"),
-        file_uri.as_os_str(),
-    ];
-    let probe_out = run_ffmpeg_bounded(
-        ffmpeg_path,
-        &probe_args,
-        64 * 1024,
-        MAX_STDERR_BYTES,
-        STORYBOARD_TIMEOUT,
-        &cancel,
-    )
-    .map_err(|e| format!("ffmpeg metadata probe failed: {e:?}"))?;
+    let remaining_budget = |deadline: Instant| -> Result<Duration, String> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            Err("ffmpeg storyboard generation timed out".to_string())
+        } else {
+            Ok(rem)
+        }
+    };
 
-    let probe_stderr = String::from_utf8_lossy(&probe_out.stderr);
-    let meta = parse_ffmpeg_metadata(&probe_stderr);
-    if !meta.has_video {
-        return Err(meta
-            .corrupt_reason
-            .unwrap_or_else(|| "no video stream detected".to_string()));
-    }
+    let (duration_ms, tile_w, tile_h) = if let Some(dur) = known_duration_ms.filter(|&d| d > 0) {
+        let (tw, th) = compute_storyboard_tile_dims(None, None);
+        (Some(dur), tw, th)
+    } else {
+        let probe_args = [
+            OsStr::new("-hide_banner"),
+            OsStr::new("-nostdin"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-i"),
+            file_uri.as_os_str(),
+        ];
+        let probe_out = run_ffmpeg_bounded(
+            ffmpeg_path,
+            &probe_args,
+            64 * 1024,
+            MAX_STDERR_BYTES,
+            remaining_budget(deadline)?,
+            &cancel,
+        )
+        .map_err(|e| format!("ffmpeg metadata probe failed: {e:?}"))?;
 
-    let duration_ms = known_duration_ms.filter(|&d| d > 0).or(meta.duration_ms);
-    let (tile_w, tile_h) = compute_storyboard_tile_dims(meta.width, meta.height);
+        let probe_stderr = String::from_utf8_lossy(&probe_out.stderr);
+        let meta = parse_ffmpeg_metadata(&probe_stderr);
+        if !meta.has_video {
+            return Err(meta
+                .corrupt_reason
+                .unwrap_or_else(|| "no video stream detected".to_string()));
+        }
+        let (tw, th) = compute_storyboard_tile_dims(meta.width, meta.height);
+        (meta.duration_ms, tw, th)
+    };
     let frame_bytes = (tile_w as usize) * (tile_h as usize) * 3;
     let target_count = usize::from(frames);
 
@@ -393,6 +406,9 @@ fn generate_video_storyboard_with_ffmpeg(
         let scale_str = format!("scale={tile_w}:{tile_h}");
         let per_frame_cap = STORYBOARD_MAX_STDOUT_BYTES.min(frame_bytes + 4096);
         for i in 0..target_count {
+            let Ok(rem) = remaining_budget(deadline) else {
+                break;
+            };
             let t_secs = (dur_ms as f64 / 1000.0) * (i as f64 + 0.5) / (target_count as f64);
             let ss_str = format!("{t_secs:.3}");
             let args = [
@@ -422,7 +438,7 @@ fn generate_video_storyboard_with_ffmpeg(
                 &args,
                 per_frame_cap,
                 MAX_STDERR_BYTES,
-                STORYBOARD_TIMEOUT,
+                rem,
                 &cancel,
             ) && out.status.success()
                 && out.stdout.len() >= frame_bytes
@@ -461,14 +477,16 @@ fn generate_video_storyboard_with_ffmpeg(
             OsStr::new("rgb24"),
             OsStr::new("-"),
         ];
-        if let Ok(out) = run_ffmpeg_bounded(
-            ffmpeg_path,
-            &args_fps,
-            single_pass_cap,
-            MAX_STDERR_BYTES,
-            STORYBOARD_TIMEOUT,
-            &cancel,
-        ) && out.status.success()
+        if let Ok(rem) = remaining_budget(deadline)
+            && let Ok(out) = run_ffmpeg_bounded(
+                ffmpeg_path,
+                &args_fps,
+                single_pass_cap,
+                MAX_STDERR_BYTES,
+                rem,
+                &cancel,
+            )
+            && out.status.success()
         {
             for chunk in out.stdout.chunks_exact(frame_bytes).take(target_count) {
                 extracted.push(chunk.to_vec());
@@ -502,7 +520,7 @@ fn generate_video_storyboard_with_ffmpeg(
                 &args_plain,
                 single_pass_cap,
                 MAX_STDERR_BYTES,
-                STORYBOARD_TIMEOUT,
+                remaining_budget(deadline)?,
                 &cancel,
             )
             .map_err(|e| format!("ffmpeg storyboard decode failed: {e:?}"))?;
@@ -750,22 +768,35 @@ pub(crate) fn find_video_duplicates_with_caps(
         Option<ProcessedVideo>,
     )> = Vec::new();
 
+    // Single-lock SQLite batch preload for warm-cache video deduplication.
+    let mut cached_map: HashMap<String, MediaSignatureRow> = if let Some(database) = db {
+        let owned_keys: Vec<(String, i64, u64)> = unique_videos
+            .iter()
+            .map(|f| {
+                (
+                    f.path.to_string_lossy().into_owned(),
+                    combine_mtime_ns(f.scan_mtime_sec, f.scan_mtime_nsec),
+                    f.scan_size,
+                )
+            })
+            .collect();
+        let key_refs: Vec<(&str, i64, u64)> = owned_keys
+            .iter()
+            .map(|(p, m, s)| (p.as_str(), *m, *s))
+            .collect();
+        database
+            .get_cached_media_signatures_batch(&key_refs, "video", hash_type_key, 64)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     for f in unique_videos {
         if check_cancelled(cancel, "inspecting", 0, 0, 0, "", &on_progress) {
             return Err("video deduplication cancelled".to_string());
         }
         let path_str = f.path.to_string_lossy();
-        let mtime_ns = combine_mtime_ns(f.scan_mtime_sec, f.scan_mtime_nsec);
-        if let Some(database) = db
-            && let Ok(Some(cached)) = database.get_cached_media_signature(
-                &path_str,
-                mtime_ns,
-                f.scan_size,
-                "video",
-                hash_type_key,
-                64,
-            )
-        {
+        if let Some(cached) = cached_map.remove(path_str.as_ref()) {
             let meta = VideoMetadata {
                 duration_ms: cached.duration_ms,
                 width: cached.width,
@@ -862,6 +893,7 @@ pub(crate) fn find_video_duplicates_with_caps(
             error: String::new(),
         });
 
+        let single_thread_ffmpeg = pool_mode == crate::io_sched::PoolMode::RotationalLba;
         let done_counter = AtomicUsize::new(0);
         let bytes_counter = AtomicU64::new(0);
 
@@ -876,6 +908,7 @@ pub(crate) fn find_video_duplicates_with_caps(
                     expected,
                     file_entry,
                     existing.as_ref(),
+                    single_thread_ffmpeg,
                     cancel,
                 );
                 if let Ok(Some(_)) = &res {
@@ -1015,13 +1048,28 @@ pub(crate) fn find_video_duplicates_with_caps(
 
     let mut uf = UnionFind::new(processed.len());
     let mut pair_sims: HashMap<(usize, usize), f32> = HashMap::new();
-    let mut clip_offsets: HashMap<usize, (f64, f32)> = HashMap::new();
+    // Maps short_idx -> (parent_long_idx, offset_secs_in_parent, sim_pct) so transitive
+    // multi-hop sub-clip chains resolve their cumulative offset relative to the keeper.
+    let mut clip_edges: HashMap<usize, (usize, f64, f32)> = HashMap::new();
 
     // Stage 1: Full-video perceptual 3D-DCT + BK-Tree + duration tolerance + temporal frame verification.
     let dur_tol_pct = params.effective_duration_tolerance_pct();
     let max_hamming: u32 = 8; // >= 87.5% 3D-DCT bit agreement
     let mut bk_tree = BkTree::new();
-    for &idx in &hashable_indices {
+    for (step, &idx) in hashable_indices.iter().enumerate() {
+        if step.is_multiple_of(128)
+            && check_cancelled(
+                cancel,
+                "matching",
+                files_hashed as u64,
+                files_hashed as u64,
+                bytes_hashed,
+                &last_pool_mode,
+                &on_progress,
+            )
+        {
+            return Err("video deduplication cancelled".to_string());
+        }
         if let Some(ref sig) = processed[idx].sig {
             let hits = bk_tree.query(&sig.dct_hash, max_hamming);
             for (other_idx, dist) in hits {
@@ -1129,10 +1177,27 @@ pub(crate) fn find_video_duplicates_with_caps(
 
             if let Some((long_idx, offset_secs, sim_pct)) = best_match {
                 pair_sims.insert(ordered_pair(short_idx, long_idx), sim_pct);
-                clip_offsets.insert(short_idx, (f64::from(offset_secs), sim_pct));
+                clip_edges.insert(short_idx, (long_idx, f64::from(offset_secs), sim_pct));
                 uf.union(short_idx, long_idx);
             }
         }
+    }
+
+    // Resolve cumulative transitive sub-clip offsets along parent chains (acyclic because parent duration > child duration).
+    let mut clip_offsets: HashMap<usize, (f64, f32)> = HashMap::with_capacity(clip_edges.len());
+    for (&short_idx, &(_, _, sim_pct)) in &clip_edges {
+        let mut total_offset = 0.0f64;
+        let mut cur = short_idx;
+        let mut hops = 0usize;
+        while let Some(&(parent, off, _)) = clip_edges.get(&cur) {
+            total_offset += off;
+            cur = parent;
+            hops += 1;
+            if hops > 32 {
+                break;
+            }
+        }
+        clip_offsets.insert(short_idx, (total_offset, sim_pct));
     }
 
     let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -1142,6 +1207,8 @@ pub(crate) fn find_video_duplicates_with_caps(
     components.retain(|_, members| members.len() >= 2);
 
     let mut extent_cache: HashMap<PathBuf, ExtentSummary> = HashMap::new();
+    let mut used_group_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(components.len());
     let mut groups: Vec<DuplicateGroup> = Vec::with_capacity(components.len());
 
     for (_, mut members) in components {
@@ -1207,6 +1274,9 @@ pub(crate) fn find_video_duplicates_with_caps(
                     corrupt: p.meta.corrupt,
                     defect_reason: p.meta.corrupt_reason.clone(),
                     clip_offset_secs,
+                    physical_non_shared: Some(
+                        ext_summary.physical_non_shared.min(p.file.scan_size),
+                    ),
                     ..Default::default()
                 }
             })
@@ -1218,8 +1288,22 @@ pub(crate) fn find_video_duplicates_with_caps(
             .map(|s| s.dct_hash.to_hex())
             .unwrap_or_else(|| "0000000000000000".to_string());
 
+        let base_id = format!("video:{sig_hex}");
+        let group_id = if used_group_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base_id}-{suffix}");
+                if used_group_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+
         groups.push(DuplicateGroup {
-            id: format!("video:{sig_hex}"),
+            id: group_id,
             kind: DedupeGroupKind::Video,
             hash: sig_hex,
             size: 0,
@@ -1305,6 +1389,7 @@ fn inspect_and_fingerprint_video(
     expected: &ExpectedFileMeta,
     file_entry: &FileEntry,
     existing: Option<&ProcessedVideo>,
+    single_thread_ffmpeg: bool,
     cancel: &AtomicBool,
 ) -> Result<Option<ProcessedVideo>, ReadFailure> {
     if cancel.load(Ordering::Acquire) {
@@ -1348,28 +1433,22 @@ fn inspect_and_fingerprint_video(
         }));
     }
 
-    let probe_args = [
-        OsStr::new("-hide_banner"),
-        OsStr::new("-nostdin"),
-        OsStr::new("-protocol_whitelist"),
-        OsStr::new("file"),
-        OsStr::new("-i"),
-        file_uri.as_os_str(),
-    ];
-    let probe_out = match run_ffmpeg_bounded(
+    // Decode keyframes AND capture ffmpeg's stream metadata header from stderr in a SINGLE
+    // process spawn (~2x faster than spawning a separate `ffmpeg -i` probe first).
+    let (frames, decode_stderr) = match decode_video_keyframes(
         ffmpeg_path,
-        &probe_args,
-        64 * 1024,
-        MAX_STDERR_BYTES,
-        FFMPEG_PROBE_TIMEOUT,
+        &file_uri,
+        params.hwaccel,
+        caps,
+        single_thread_ffmpeg,
         cancel,
     ) {
-        Ok(out) => out,
+        Ok(res) => res,
         Err(SubprocessError::Cancelled) => return Err(ReadFailure::Cancelled),
         Err(SubprocessError::TimedOut) => {
             let m = VideoMetadata {
                 corrupt: true,
-                corrupt_reason: Some("ffmpeg metadata probe timed out".to_string()),
+                corrupt_reason: Some("ffmpeg keyframe decode timed out".to_string()),
                 ..Default::default()
             };
             return Ok(Some(ProcessedVideo {
@@ -1381,8 +1460,36 @@ fn inspect_and_fingerprint_video(
         Err(SubprocessError::SpawnFailed) => return Err(ReadFailure::IoError),
     };
 
-    let probe_stderr = String::from_utf8_lossy(&probe_out.stderr);
-    let mut meta = parse_ffmpeg_metadata(&probe_stderr);
+    let mut meta = parse_ffmpeg_metadata(&decode_stderr);
+    // Real ffmpeg emits full Input/Duration/Stream headers on stderr during keyframe decode.
+    // If a quiet wrapper or custom shim omitted stderr metadata, fall back to a fast probe.
+    if meta.duration_ms.is_none() && meta.width.is_none() && !meta.has_audio {
+        let probe_args = [
+            OsStr::new("-hide_banner"),
+            OsStr::new("-nostdin"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-i"),
+            file_uri.as_os_str(),
+        ];
+        if let Ok(probe_out) = run_ffmpeg_bounded(
+            ffmpeg_path,
+            &probe_args,
+            64 * 1024,
+            MAX_STDERR_BYTES,
+            Duration::from_secs(10),
+            cancel,
+        ) {
+            let probe_stderr = String::from_utf8_lossy(&probe_out.stderr);
+            let probed = parse_ffmpeg_metadata(&probe_stderr);
+            if probed.has_video || probed.duration_ms.is_some() || probed.has_audio {
+                meta = probed;
+            }
+        }
+    }
+    if !meta.has_video && !frames.is_empty() {
+        meta.has_video = true;
+    }
     if !meta.has_video {
         if !meta.corrupt {
             meta.corrupt = true;
@@ -1394,22 +1501,6 @@ fn inspect_and_fingerprint_video(
             sig: None,
         }));
     }
-
-    let frames = match decode_video_keyframes(ffmpeg_path, &file_uri, params.hwaccel, caps, cancel)
-    {
-        Ok(f) => f,
-        Err(SubprocessError::Cancelled) => return Err(ReadFailure::Cancelled),
-        Err(SubprocessError::TimedOut) => {
-            meta.corrupt = true;
-            meta.corrupt_reason = Some("ffmpeg keyframe decode timed out".to_string());
-            return Ok(Some(ProcessedVideo {
-                file: file_entry.clone(),
-                meta,
-                sig: None,
-            }));
-        }
-        Err(SubprocessError::SpawnFailed) => return Err(ReadFailure::IoError),
-    };
 
     if frames.is_empty() {
         meta.corrupt = true;
@@ -1455,8 +1546,9 @@ fn decode_video_keyframes(
     file_uri: &OsStr,
     hwaccel_mode: HwAccelMode,
     caps: &MediaCapabilities,
+    single_thread: bool,
     cancel: &AtomicBool,
-) -> Result<Vec<[u8; KEYFRAME_BYTES]>, SubprocessError> {
+) -> Result<(Vec<[u8; KEYFRAME_BYTES]>, String), SubprocessError> {
     let selected_hwaccel = select_hwaccel(hwaccel_mode, caps);
     if let Some(hw) = selected_hwaccel {
         let mut args: Vec<OsString> = vec![
@@ -1467,6 +1559,10 @@ fn decode_video_keyframes(
             OsString::from("-hwaccel"),
             OsString::from(hw),
         ];
+        if single_thread {
+            args.push(OsString::from("-threads"));
+            args.push(OsString::from("1"));
+        }
         if hw == "vaapi" {
             args.push(OsString::from("-hwaccel_device"));
             args.push(OsString::from("/dev/dri/renderD128"));
@@ -1501,7 +1597,7 @@ fn decode_video_keyframes(
         {
             let frames = split_rawvideo_frames(&out.stdout);
             if !frames.is_empty() {
-                return Ok(frames);
+                return Ok((frames, String::from_utf8_lossy(&out.stderr).into_owned()));
             }
         }
     }
@@ -1509,11 +1605,17 @@ fn decode_video_keyframes(
     // Pure software decode fallback (or default when hwaccel is None/unavailable).
     let max_frames_str = MAX_KEYFRAMES.to_string();
     let scale_str = format!("scale={KEYFRAME_SIDE}:{KEYFRAME_SIDE}");
-    let args = [
+    let mut args: Vec<&OsStr> = vec![
         OsStr::new("-hide_banner"),
         OsStr::new("-nostdin"),
         OsStr::new("-protocol_whitelist"),
         OsStr::new("file"),
+    ];
+    if single_thread {
+        args.push(OsStr::new("-threads"));
+        args.push(OsStr::new("1"));
+    }
+    args.extend_from_slice(&[
         OsStr::new("-skip_frame"),
         OsStr::new("nokey"),
         OsStr::new("-i"),
@@ -1530,7 +1632,7 @@ fn decode_video_keyframes(
         OsStr::new("-pix_fmt"),
         OsStr::new("gray"),
         OsStr::new("-"),
-    ];
+    ]);
     let out = run_ffmpeg_bounded(
         ffmpeg_path,
         &args,
@@ -1539,7 +1641,10 @@ fn decode_video_keyframes(
         FFMPEG_DECODE_TIMEOUT,
         cancel,
     )?;
-    Ok(split_rawvideo_frames(&out.stdout))
+    Ok((
+        split_rawvideo_frames(&out.stdout),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
 }
 
 fn select_hwaccel(mode: HwAccelMode, caps: &MediaCapabilities) -> Option<&'static str> {
@@ -2324,7 +2429,8 @@ fn fft_radix2(buf: &mut [(f64, f64)]) {
 }
 
 /// Finds the best alignment offset `(offset_secs, similarity_pct)` of `short_chroma` inside
-/// `long_chroma` using sliding normalized cosine cross-correlation.
+/// `long_chroma` using sliding normalized cosine cross-correlation with precomputed zero-energy
+/// flags and exact upper-bound early-exit pruning.
 pub fn align_chroma_subclip(
     short_chroma: &[[f32; 12]],
     long_chroma: &[[f32; 12]],
@@ -2341,34 +2447,72 @@ pub fn align_chroma_subclip(
 
     let m = short_chroma.len();
     let max_start = long_chroma.len() - m;
+
+    // Precompute zero-energy masks once instead of repeating 24 float ops per inner step.
+    let short_zero: Vec<bool> = short_chroma
+        .iter()
+        .map(|f| f.iter().map(|v| v * v).sum::<f32>() <= 1e-12)
+        .collect();
+    let long_zero: Vec<bool> = long_chroma
+        .iter()
+        .map(|f| f.iter().map(|v| v * v).sum::<f32>() <= 1e-12)
+        .collect();
+
+    let m_f32 = m as f32;
+    let min_sum_needed = ((min_sim_pct / 100.0) * m_f32) - 1e-4;
     let mut best_start = 0usize;
-    let mut best_sim = -1.0f32;
+    let mut best_sum = -1.0f32;
 
     for start in 0..=max_start {
+        let cutoff = best_sum.max(min_sum_needed);
         let mut sim_sum = 0.0f32;
-        for (i, s_frame) in short_chroma.iter().enumerate() {
-            let l_frame = &long_chroma[start + i];
-            let s_zero = s_frame.iter().map(|v| v * v).sum::<f32>() <= 1e-12;
-            let l_zero = l_frame.iter().map(|v| v * v).sum::<f32>() <= 1e-12;
+        let l_slice = &long_chroma[start..start + m];
+        let lz_slice = &long_zero[start..start + m];
+        let mut pruned = false;
+
+        for i in 0..m {
+            let s_zero = short_zero[i];
+            let l_zero = lz_slice[i];
             let frame_sim = if s_zero && l_zero {
                 1.0
             } else if s_zero || l_zero {
                 0.0
             } else {
                 // Chroma frames are already L2-normalized to unit length by `compute_chroma_frames`.
-                let dot: f32 = s_frame.iter().zip(l_frame.iter()).map(|(a, b)| a * b).sum();
+                let s = &short_chroma[i];
+                let l = &l_slice[i];
+                let dot = s[0] * l[0]
+                    + s[1] * l[1]
+                    + s[2] * l[2]
+                    + s[3] * l[3]
+                    + s[4] * l[4]
+                    + s[5] * l[5]
+                    + s[6] * l[6]
+                    + s[7] * l[7]
+                    + s[8] * l[8]
+                    + s[9] * l[9]
+                    + s[10] * l[10]
+                    + s[11] * l[11];
                 dot.clamp(0.0, 1.0)
             };
             sim_sum += frame_sim;
+            // Exact upper bound: each remaining frame can contribute at most 1.0.
+            let remaining = (m - 1 - i) as f32;
+            if sim_sum + remaining < cutoff {
+                pruned = true;
+                break;
+            }
         }
-        let mean_sim = sim_sum / (m as f32);
-        if mean_sim > best_sim {
-            best_sim = mean_sim;
+        if !pruned && sim_sum > best_sum {
+            best_sum = sim_sum;
             best_start = start;
         }
     }
 
-    let sim_pct = (best_sim * 100.0).clamp(0.0, 100.0);
+    if best_sum < 0.0 {
+        return None;
+    }
+    let sim_pct = ((best_sum / m_f32) * 100.0).clamp(0.0, 100.0);
     if sim_pct >= min_sim_pct {
         Some((best_start as f32 * hop_secs, sim_pct))
     } else {
@@ -3452,5 +3596,40 @@ exit 1
         let caps = probe_media_capabilities();
         assert!(!caps.onnx_model_available);
         assert_eq!(caps.onnx_backend, "spatial_hog_fallback");
+    }
+
+    #[test]
+    fn align_chroma_subclip_pruning_matches_exact_and_is_fast() {
+        // Build a deterministic 10-minute (2400 frames at 0.25s hop) chroma sequence
+        // and a 30-second (120 frames) sub-clip planted at t = 180.0s (frame 720).
+        let make_frame = |seed: usize| -> [f32; 12] {
+            let mut v = [0.0f32; 12];
+            let mut state = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            for slot in &mut v {
+                state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (state >> 30);
+                state = state.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (state >> 27);
+                *slot = ((state & 0xFFFF) as f32) / 65535.0;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for slot in &mut v {
+                *slot /= norm;
+            }
+            v
+        };
+        let long_seq: Vec<[f32; 12]> = (0..2400).map(make_frame).collect();
+        let short_seq: Vec<[f32; 12]> = long_seq[720..840].to_vec();
+
+        let started = Instant::now();
+        let res = align_chroma_subclip(&short_seq, &long_seq, 0.25, 90.0);
+        let elapsed = started.elapsed();
+
+        let (offset_secs, sim_pct) = res.expect("sub-clip must align");
+        assert!((offset_secs - 180.0).abs() < 1e-3, "offset={offset_secs}");
+        assert!(sim_pct >= 99.9, "sim={sim_pct}");
+        // Even in debug builds this completes in a few milliseconds thanks to early-exit pruning.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "align_chroma_subclip took too long: {elapsed:?}"
+        );
     }
 }

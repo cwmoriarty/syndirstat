@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# SynDirStat - Build Script (v3.1.0 Rust Workspace + Web UI + FFmpeg + ONNX)
+# SynDirStat - Build Script (v3.2.0 Rust Workspace + Web UI + FFmpeg + ONNX)
 # Compiles React/Vite Web UI and builds static musl Linux + host binaries
 # ==============================================================================
 
@@ -21,7 +21,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WEB_DIR="${ROOT_DIR}/web"
 BUILD_BIN_DIR="${ROOT_DIR}/build/bin"
 BUILD_MODELS_DIR="${ROOT_DIR}/build/models"
-VERSION="3.1.0"
+VERSION="3.2.0"
 
 echo "======================================================"
 echo " [1/4] Building Web UI (${WEB_DIR})..."

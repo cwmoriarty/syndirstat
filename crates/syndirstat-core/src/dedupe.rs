@@ -208,11 +208,35 @@ pub fn find_exact_duplicates(
         mark_dir_chain_ineligible(parent, &mut scope.dirs, &scope.dir_idx_by_id);
     }
 
-    // Stage 3: Cache lookup + Progressive Hashing (4 KB head/tail xxHash3 -> full digest).
+    // Stage 3: Cache lookup (single-lock SQLite batch preload) + Progressive Hashing.
     let mut file_digests: HashMap<NodeId, String> = HashMap::new();
     let mut pending_db_rows: Vec<CachedHashRow> = Vec::new();
     let mut stage3a_items: Vec<(ScheduledFile, ExpectedFileMeta)> = Vec::new();
     let mut stage3b_direct_items: Vec<(ScheduledFile, ExpectedFileMeta)> = Vec::new();
+
+    let batch_cached_hashes: HashMap<String, String> = if let Some(database) = db {
+        let mut owned_keys: Vec<(String, u64, i64, u32)> = Vec::new();
+        for rep_indices in verified_by_size.values() {
+            for &idx in rep_indices {
+                let f = &scope.files[idx];
+                owned_keys.push((
+                    f.path.to_string_lossy().into_owned(),
+                    f.scan_size,
+                    f.scan_mtime_sec,
+                    f.scan_mtime_nsec,
+                ));
+            }
+        }
+        let key_refs: Vec<(&str, u64, i64, u32)> = owned_keys
+            .iter()
+            .map(|(p, sz, ms, mns)| (p.as_str(), *sz, *ms, *mns))
+            .collect();
+        database
+            .get_cached_hashes_batch(&key_refs, params.hash_algo.as_str())
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
 
     for rep_indices in verified_by_size.values() {
         let mut cached_hits = Vec::new();
@@ -220,16 +244,24 @@ pub fn find_exact_duplicates(
 
         for &idx in rep_indices {
             let f = &scope.files[idx];
-            if let Some(digest) = lookup_cached_digest(
-                &f.path,
-                f.scan_size,
-                f.scan_mtime_sec,
-                f.scan_mtime_nsec,
-                params.hash_algo,
-                params.xattr_cache,
-                db,
-                &mut pending_db_rows,
-            ) {
+            let path_str = f.path.to_string_lossy();
+            let cached_digest = if let Some(d) = batch_cached_hashes.get(path_str.as_ref()) {
+                Some(d.clone())
+            } else if params.xattr_cache {
+                lookup_cached_digest(
+                    &f.path,
+                    f.scan_size,
+                    f.scan_mtime_sec,
+                    f.scan_mtime_nsec,
+                    params.hash_algo,
+                    true,
+                    None,
+                    &mut pending_db_rows,
+                )
+            } else {
+                None
+            };
+            if let Some(digest) = cached_digest {
                 cached_hits.push((f.node_id, digest));
             } else {
                 uncached.push(idx);
@@ -767,6 +799,13 @@ pub fn find_exact_duplicates(
                         in_recycle: d.in_recycle,
                         is_keeper: idx == 0,
                         locked_keeper: false,
+                        physical_non_shared: Some(if all_files_reflinked {
+                            0
+                        } else if params.detect_shared_extents {
+                            folder_non_shared_bytes[idx]
+                        } else {
+                            d.effective_size
+                        }),
                         ..Default::default()
                     }
                 })
@@ -917,6 +956,16 @@ pub fn find_exact_duplicates(
                     in_recycle: f.in_recycle,
                     is_keeper: i == 0,
                     locked_keeper: false,
+                    physical_non_shared: Some(if already_reflinked {
+                        0
+                    } else if params.detect_shared_extents {
+                        ext_summaries
+                            .get(i)
+                            .map(|s| s.physical_non_shared.min(size))
+                            .unwrap_or(size)
+                    } else {
+                        size
+                    }),
                     ..Default::default()
                 }
             })

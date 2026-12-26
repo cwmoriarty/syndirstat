@@ -27,6 +27,8 @@ interface RenderRect {
   h: number;
   depth: number;
   color: string;
+  lowerName: string;
+  lowerPath: string;
 }
 
 interface BranchBox {
@@ -67,20 +69,49 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const ttNameRef = useRef<HTMLDivElement | null>(null);
+  const ttPathLabelRef = useRef<HTMLSpanElement | null>(null);
+  const ttPathValRef = useRef<HTMLElement | null>(null);
+  const ttSizeRef = useRef<HTMLElement | null>(null);
+  const ttAllocRef = useRef<HTMLElement | null>(null);
+  const ttExtraLabel1Ref = useRef<HTMLSpanElement | null>(null);
+  const ttExtraVal1Ref = useRef<HTMLElement | null>(null);
+  const ttExtraRow2Ref = useRef<HTMLDivElement | null>(null);
+  const ttExtraLabel2Ref = useRef<HTMLSpanElement | null>(null);
+  const ttExtraVal2Ref = useRef<HTMLElement | null>(null);
+  const ttExtraRow3Ref = useRef<HTMLDivElement | null>(null);
+  const ttExtraVal3Ref = useRef<HTMLElement | null>(null);
   const hoveredRef = useRef<RenderRect | null>(null);
 
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [currentZoomNode, setCurrentZoomNode] = useState<FileNode | null>(rootNode);
-  const [hoveredRect, setHoveredRect] = useState<RenderRect | null>(null);
   const [selectedRect, setSelectedRect] = useState<RenderRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedPath, setCopiedPath] = useState(false);
+
+  // Release canvas GPU/backing stores on unmount
+  useEffect(() => {
+    const baseEl = baseCanvasRef.current;
+    const overlayEl = overlayCanvasRef.current;
+    return () => {
+      if (baseEl) {
+        baseEl.width = 0;
+        baseEl.height = 0;
+      }
+      if (overlayEl) {
+        overlayEl.width = 0;
+        overlayEl.height = 0;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const focused = findNodeByPath(rootNode, focusPath);
     setCurrentZoomNode(focused || rootNode);
     hoveredRef.current = null;
-    setHoveredRect(null);
+    if (tooltipRef.current) {
+      tooltipRef.current.style.opacity = '0';
+    }
     setSelectedRect(null);
   }, [rootNode, focusPath]);
 
@@ -235,6 +266,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         h,
         depth: leaf.depth,
         color,
+        lowerName: leaf.data.name.toLowerCase(),
+        lowerPath: leaf.data.path.toLowerCase(),
       };
       leaves.push(rr);
 
@@ -255,21 +288,22 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const deferredQuery = useDeferredValue(normalizedQuery);
 
-  const matchCount = useMemo(() => {
-    if (!normalizedQuery) return 0;
-    let count = 0;
-    for (const r of rects) {
-      if (
-        r.node.name.toLowerCase().includes(normalizedQuery) ||
-        r.node.path.toLowerCase().includes(normalizedQuery)
-      ) {
-        count++;
+  const matchingRects = useMemo(() => {
+    if (!deferredQuery) return null;
+    const hits: RenderRect[] = [];
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      if (r.lowerName.includes(deferredQuery) || r.lowerPath.includes(deferredQuery)) {
+        hits.push(r);
       }
     }
-    return count;
-  }, [rects, normalizedQuery]);
+    return hits;
+  }, [rects, deferredQuery]);
 
-  // Base Canvas Layer: 2-axis parabolic pillow cushion shading + inline labels
+  const matchCount = matchingRects ? matchingRects.length : 0;
+
+  // Base Canvas Layer: authentic vintage WinDirStat 2-axis parabolic pillow cushion shading.
+  // Never repaints during search typing or hover!
   useEffect(() => {
     const canvas = baseCanvasRef.current;
     if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0) return;
@@ -289,43 +323,37 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     ctx.clearRect(0, 0, width, height);
 
     const isCushion = shadingMode === 'cushion';
-    const hasSearch = deferredQuery.length > 0;
 
-    for (const r of rects) {
-      const isMatch =
-        hasSearch &&
-        (r.node.name.toLowerCase().includes(deferredQuery) ||
-          r.node.path.toLowerCase().includes(deferredQuery));
-
-      ctx.globalAlpha = hasSearch && !isMatch ? 0.16 : 1;
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
       ctx.fillStyle = r.color;
       ctx.fillRect(r.x0, r.y0, r.w, r.h);
 
       // True 2-axis parabolic pillow bevel. Gradients are skipped for tiny tiles: they are
       // the vast majority of tiles, cost two gradient objects each, and the shading is not
-      // perceptible below ~8px.
-      if (isCushion && r.w > 8 && r.h > 8) {
+      // perceptible below ~7px.
+      if (isCushion && r.w > 7 && r.h > 7) {
         const vGrad = ctx.createLinearGradient(r.x0, r.y0, r.x0, r.y1);
-        vGrad.addColorStop(0, 'rgba(255, 255, 255, 0.28)');
-        vGrad.addColorStop(0.22, 'rgba(255, 255, 255, 0.06)');
-        vGrad.addColorStop(0.7, 'rgba(0, 0, 0, 0.05)');
-        vGrad.addColorStop(1, 'rgba(0, 0, 0, 0.36)');
+        vGrad.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
+        vGrad.addColorStop(0.18, 'rgba(255, 255, 255, 0.08)');
+        vGrad.addColorStop(0.68, 'rgba(0, 0, 0, 0.06)');
+        vGrad.addColorStop(1, 'rgba(0, 0, 0, 0.42)');
         ctx.fillStyle = vGrad;
         ctx.fillRect(r.x0, r.y0, r.w, r.h);
 
         const hGrad = ctx.createLinearGradient(r.x0, r.y0, r.x1, r.y0);
-        hGrad.addColorStop(0, 'rgba(255, 255, 255, 0.2)');
-        hGrad.addColorStop(0.22, 'rgba(255, 255, 255, 0.03)');
-        hGrad.addColorStop(0.75, 'rgba(0, 0, 0, 0.04)');
-        hGrad.addColorStop(1, 'rgba(0, 0, 0, 0.32)');
+        hGrad.addColorStop(0, 'rgba(255, 255, 255, 0.24)');
+        hGrad.addColorStop(0.2, 'rgba(255, 255, 255, 0.04)');
+        hGrad.addColorStop(0.74, 'rgba(0, 0, 0, 0.05)');
+        hGrad.addColorStop(1, 'rgba(0, 0, 0, 0.36)');
         ctx.fillStyle = hGrad;
         ctx.fillRect(r.x0, r.y0, r.w, r.h);
       }
 
       if (r.w > 2 && r.h > 2) {
-        ctx.strokeStyle = isMatch ? '#fbbf24' : 'rgba(0, 0, 0, 0.42)';
-        ctx.lineWidth = isMatch ? 1.5 : 0.5;
-        ctx.strokeRect(r.x0, r.y0, r.w, r.h);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.48)';
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(r.x0 + 0.375, r.y0 + 0.375, r.w - 0.75, r.h - 0.75);
       }
 
       if (r.w >= 68 && r.h >= 22) {
@@ -335,83 +363,155 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         ctx.clip();
         ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif';
         ctx.textBaseline = 'top';
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
         ctx.fillText(r.node.name, r.x0 + 6, r.y0 + 6);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
         ctx.fillText(r.node.name, r.x0 + 5, r.y0 + 5);
         if (r.h >= 38 && r.w >= 88) {
           ctx.font = '400 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          ctx.fillText(formatBytes(r.node.size), r.x0 + 6, r.y0 + 21);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.84)';
           ctx.fillText(formatBytes(r.node.size), r.x0 + 5, r.y0 + 20);
         }
         ctx.restore();
       }
     }
 
-    ctx.globalAlpha = 1;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.lineWidth = 1;
+    for (const b of branchBoxes) {
+      ctx.strokeRect(b.x0 + 0.5, b.y0 + 0.5, b.w - 1, b.h - 1);
+    }
+  }, [rects, branchBoxes, canvasSize, shadingMode]);
 
-    if (!hasSearch) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-      ctx.lineWidth = 1;
-      for (const b of branchBoxes) {
-        ctx.strokeRect(b.x0 + 0.5, b.y0 + 0.5, b.w - 1, b.h - 1);
+  // Imperative Overlay Canvas Renderer: <0.2ms search spotlight + hover + selection with ZERO React rerenders on hover
+  const drawOverlay = useCallback(
+    (hovered: RenderRect | null) => {
+      const canvas = overlayCanvasRef.current;
+      if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const { width, height } = canvasSize;
+      const dpr = window.devicePixelRatio || 1;
+
+      if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+        canvas.width = width * dpr;
+        canvas.height = height * dpr;
+        canvas.style.width = `${width}px`;
+        canvas.style.height = `${height}px`;
       }
-    }
-  }, [rects, branchBoxes, canvasSize, shadingMode, deferredQuery]);
 
-  // Overlay Canvas Layer: <0.2ms hover/selection drawing
-  useEffect(() => {
-    const canvas = overlayCanvasRef.current;
-    if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+      ctx.resetTransform();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, width, height);
 
-    const { width, height } = canvasSize;
-    const dpr = window.devicePixelRatio || 1;
-
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-    }
-
-    ctx.resetTransform();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
-
-    if (hoveredRect) {
-      if (hoveredRect.drillTarget) {
-        const branch = branchBoxes.find((b) => b.node === hoveredRect.drillTarget);
-        if (branch) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(branch.x0 + 0.5, branch.y0 + 0.5, branch.w - 1, branch.h - 1);
+      // Search spotlight layer: dims non-matching regions via single fill + clearRect punch-outs
+      // so typing in search never repaints cushion gradients on the base canvas!
+      if (matchingRects) {
+        ctx.fillStyle = 'rgba(10, 10, 12, 0.78)';
+        ctx.fillRect(0, 0, width, height);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.5;
+        for (let i = 0; i < matchingRects.length; i++) {
+          const r = matchingRects[i];
+          ctx.clearRect(r.x0, r.y0, r.w, r.h);
+          if (r.w > 2 && r.h > 2) {
+            ctx.strokeRect(r.x0 + 0.75, r.y0 + 0.75, Math.max(1, r.w - 1.5), Math.max(1, r.h - 1.5));
+          }
         }
       }
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(
-        hoveredRect.x0 + 0.5,
-        hoveredRect.y0 + 0.5,
-        Math.max(1, hoveredRect.w - 1),
-        Math.max(1, hoveredRect.h - 1),
-      );
-    }
 
-    if (selectedRect) {
-      ctx.strokeStyle = '#74c69d';
-      ctx.lineWidth = 2.5;
-      ctx.strokeRect(
-        selectedRect.x0 + 0.5,
-        selectedRect.y0 + 0.5,
-        Math.max(1, selectedRect.w - 1),
-        Math.max(1, selectedRect.h - 1),
-      );
-    }
-  }, [hoveredRect, selectedRect, branchBoxes, canvasSize]);
+      if (hovered) {
+        if (hovered.drillTarget) {
+          const branch = branchBoxes.find((b) => b.node === hovered.drillTarget);
+          if (branch) {
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(branch.x0 + 0.5, branch.y0 + 0.5, branch.w - 1, branch.h - 1);
+          }
+        }
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(
+          hovered.x0 + 0.5,
+          hovered.y0 + 0.5,
+          Math.max(1, hovered.w - 1),
+          Math.max(1, hovered.h - 1),
+        );
+      }
 
-  // O(1) Spatial Grid hit-testing + zero-rerender DOM tooltip positioning
+      if (selectedRect) {
+        ctx.strokeStyle = '#74c69d';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(
+          selectedRect.x0 + 0.5,
+          selectedRect.y0 + 0.5,
+          Math.max(1, selectedRect.w - 1),
+          Math.max(1, selectedRect.h - 1),
+        );
+      }
+    },
+    [matchingRects, selectedRect, branchBoxes, canvasSize],
+  );
+
+  useEffect(() => {
+    drawOverlay(hoveredRef.current);
+  }, [drawOverlay]);
+
+  const updateTooltipDom = useCallback(
+    (hit: RenderRect) => {
+      if (ttNameRef.current) ttNameRef.current.textContent = hit.node.name;
+      if (ttPathLabelRef.current) {
+        ttPathLabelRef.current.textContent = hit.node.is_aggregate ? 'In folder' : 'Path';
+      }
+      if (ttPathValRef.current) {
+        ttPathValRef.current.textContent = hit.node.is_aggregate
+          ? hit.node.path.slice(0, -2) || '/'
+          : hit.node.path;
+      }
+      if (ttSizeRef.current) ttSizeRef.current.textContent = formatBytes(hit.node.size);
+      if (ttAllocRef.current) {
+        ttAllocRef.current.textContent = formatBytes(hit.node.allocated ?? hit.node.size);
+      }
+      if (hit.node.is_aggregate) {
+        if (ttExtraLabel1Ref.current) ttExtraLabel1Ref.current.textContent = 'Contents';
+        if (ttExtraVal1Ref.current) {
+          ttExtraVal1Ref.current.className = '';
+          ttExtraVal1Ref.current.textContent = 'Grouped: too small to draw at this zoom';
+        }
+        if (ttExtraRow2Ref.current) ttExtraRow2Ref.current.style.display = 'none';
+        if (ttExtraRow3Ref.current) ttExtraRow3Ref.current.style.display = 'none';
+      } else {
+        if (ttExtraLabel1Ref.current) ttExtraLabel1Ref.current.textContent = 'Type';
+        if (ttExtraVal1Ref.current) {
+          ttExtraVal1Ref.current.className = 'mono';
+          ttExtraVal1Ref.current.textContent = hit.node.is_dir
+            ? `Folder · ${(hit.node.files || 0).toLocaleString()} files`
+            : hit.node.ext || '[no extension]';
+        }
+        if (ttExtraRow2Ref.current) {
+          if (colorBy === 'class' && !hit.node.is_dir) {
+            ttExtraRow2Ref.current.style.display = '';
+            if (ttExtraLabel2Ref.current) ttExtraLabel2Ref.current.textContent = 'Class';
+            if (ttExtraVal2Ref.current) ttExtraVal2Ref.current.textContent = getFileClass(hit.node);
+          } else {
+            ttExtraRow2Ref.current.style.display = 'none';
+          }
+        }
+        if (ttExtraRow3Ref.current) {
+          ttExtraRow3Ref.current.style.display = '';
+          if (ttExtraVal3Ref.current) {
+            ttExtraVal3Ref.current.textContent = new Date(hit.node.mtime * 1000).toLocaleString();
+          }
+        }
+      }
+    },
+    [colorBy],
+  );
+
+  // O(1) Spatial Grid hit-testing + 0-React-rerender overlay draw & DOM tooltip updates
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = overlayCanvasRef.current;
     if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0 || spatialGrid.length === 0) return;
@@ -433,7 +533,10 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
     if (hit !== hoveredRef.current) {
       hoveredRef.current = hit;
-      setHoveredRect(hit);
+      drawOverlay(hit);
+      if (hit) {
+        updateTooltipDom(hit);
+      }
     }
 
     if (tooltipRef.current) {
@@ -451,7 +554,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const handleMouseLeave = () => {
     if (hoveredRef.current !== null) {
       hoveredRef.current = null;
-      setHoveredRect(null);
+      drawOverlay(null);
     }
     if (tooltipRef.current) {
       tooltipRef.current.style.opacity = '0';
@@ -469,7 +572,9 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     if (!target) return;
     setCurrentZoomNode(target);
     hoveredRef.current = null;
-    setHoveredRect(null);
+    if (tooltipRef.current) {
+      tooltipRef.current.style.opacity = '0';
+    }
     setSelectedRect(null);
   }, []);
 
@@ -649,54 +754,31 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
           className="treemap-tooltip"
           style={{ left: 0, top: 0, opacity: 0, willChange: 'transform' }}
         >
-          {hoveredRect && (
-            <>
-              <div className="tt-name">{hoveredRect.node.name}</div>
-              <div className="tt-row">
-                <span>{hoveredRect.node.is_aggregate ? 'In folder' : 'Path'}</span>
-                <strong className="mono">
-                  {hoveredRect.node.is_aggregate
-                    ? hoveredRect.node.path.slice(0, -2) || '/'
-                    : hoveredRect.node.path}
-                </strong>
-              </div>
-              <div className="tt-row">
-                <span>Logical size</span>
-                <strong className="tabular">{formatBytes(hoveredRect.node.size)}</strong>
-              </div>
-              <div className="tt-row">
-                <span>Allocated</span>
-                <strong className="tabular">{formatBytes(hoveredRect.node.allocated ?? hoveredRect.node.size)}</strong>
-              </div>
-              {hoveredRect.node.is_aggregate ? (
-                <div className="tt-row">
-                  <span>Contents</span>
-                  <strong>Grouped: too small to draw at this zoom</strong>
-                </div>
-              ) : (
-                <>
-                  <div className="tt-row">
-                    <span>Type</span>
-                    <strong className="mono">
-                      {hoveredRect.node.is_dir
-                        ? `Folder · ${(hoveredRect.node.files || 0).toLocaleString()} files`
-                        : hoveredRect.node.ext || '[no extension]'}
-                    </strong>
-                  </div>
-                  {colorBy === 'class' && !hoveredRect.node.is_dir && (
-                    <div className="tt-row">
-                      <span>Class</span>
-                      <strong>{getFileClass(hoveredRect.node)}</strong>
-                    </div>
-                  )}
-                  <div className="tt-row">
-                    <span>Modified</span>
-                    <strong className="tabular">{new Date(hoveredRect.node.mtime * 1000).toLocaleString()}</strong>
-                  </div>
-                </>
-              )}
-            </>
-          )}
+          <div ref={ttNameRef} className="tt-name" />
+          <div className="tt-row">
+            <span ref={ttPathLabelRef}>Path</span>
+            <strong ref={ttPathValRef} className="mono" />
+          </div>
+          <div className="tt-row">
+            <span>Logical size</span>
+            <strong ref={ttSizeRef} className="tabular" />
+          </div>
+          <div className="tt-row">
+            <span>Allocated</span>
+            <strong ref={ttAllocRef} className="tabular" />
+          </div>
+          <div className="tt-row">
+            <span ref={ttExtraLabel1Ref}>Type</span>
+            <strong ref={ttExtraVal1Ref} className="mono" />
+          </div>
+          <div ref={ttExtraRow2Ref} className="tt-row" style={{ display: 'none' }}>
+            <span ref={ttExtraLabel2Ref}>Class</span>
+            <strong ref={ttExtraVal2Ref} />
+          </div>
+          <div ref={ttExtraRow3Ref} className="tt-row">
+            <span>Modified</span>
+            <strong ref={ttExtraVal3Ref} className="tabular" />
+          </div>
         </div>
       </div>
 
