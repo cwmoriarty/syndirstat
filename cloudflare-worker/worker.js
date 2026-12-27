@@ -105,6 +105,12 @@ export default {
       });
     }
 
+    // When served from the dsm.cpan.zip Workers custom domain (no origin server),
+    // redirect non-catalog requests to cpan.zip instead of calling fetch(request) on 100:: (522).
+    if (url.hostname === "dsm.cpan.zip") {
+      return Response.redirect(`https://cpan.zip${url.pathname}${url.search}`, 301);
+    }
+
     // Pass all other requests (HTML landing page, SPKs, icons) through to GitHub Pages
     return fetch(request);
   }
